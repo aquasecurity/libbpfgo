@@ -371,6 +371,49 @@ func (p *BPFProg) DetachXDPLegacy(deviceName string, flag XDPFlags) error {
 	return nil
 }
 
+// AttachTCX attaches the BPFProg to the network device given by deviceName
+// using the tcx (traffic control express) hook, at the end of the device's
+// tcx chain. Unlike the legacy tc hook (Module.TcHookInit), no clsact qdisc
+// has to be created beforehand, and destroying the returned link detaches
+// the program.
+//
+// The direction comes from the program's expected attach type, which must be
+// BPFAttachTypeTCXIngress or BPFAttachTypeTCXEgress. libbpf sets it for the
+// "tcx/ingress", "tcx/egress", "tc/ingress" and "tc/egress" sections. For a
+// program in any other section, call SetExpectedAttachType before the object
+// is loaded.
+//
+// Requires Linux 6.6 or newer.
+func (p *BPFProg) AttachTCX(deviceName string) (*BPFLink, error) {
+	attachType := BPFAttachType(C.bpf_program__expected_attach_type(p.prog))
+	if attachType != BPFAttachTypeTCXIngress && attachType != BPFAttachTypeTCXEgress {
+		return nil, fmt.Errorf("failed to attach tcx on device %s to program %s: expected attach type is %s, not %s or %s",
+			deviceName, p.Name(), attachType, BPFAttachTypeTCXIngress, BPFAttachTypeTCXEgress)
+	}
+
+	iface, err := net.InterfaceByName(deviceName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to find device by name %s: %w", deviceName, err)
+	}
+
+	// A nil opts leaves flags, relative_fd, relative_id and expected_revision
+	// zeroed, which appends the program to the device's tcx chain.
+	linkC, errno := C.bpf_program__attach_tcx(p.prog, C.int(iface.Index), nil)
+	if linkC == nil {
+		return nil, fmt.Errorf("failed to attach tcx on device %s to program %s: %w", deviceName, p.Name(), errno)
+	}
+
+	bpfLink := &BPFLink{
+		link:      linkC,
+		prog:      p,
+		linkType:  TCX,
+		eventName: fmt.Sprintf("tcx-%s-%s", p.Name(), deviceName),
+	}
+	p.module.links = append(p.module.links, bpfLink)
+
+	return bpfLink, nil
+}
+
 func (p *BPFProg) AttachTracepoint(category, name string) (*BPFLink, error) {
 	tpCategoryC := C.CString(category)
 	defer C.free(unsafe.Pointer(tpCategoryC))
