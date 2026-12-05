@@ -153,6 +153,7 @@ struct rb_batch {
     char *buf;
     size_t len;
     size_t cap;
+    __u64 lost;  // records dropped because the block could not grow
     size_t n;    // records gathered by the current poll
     int more;    // the current poll stopped at a limit: records remain
     int stop_fd; // eventfd in the ring's epoll set, written by Stop
@@ -161,6 +162,7 @@ struct ring_buffer *cgo_init_ring_buf_batch(int map_fd, struct rb_batch *b);
 void cgo_free_ring_buf_batch(struct ring_buffer *rb, struct rb_batch *b);
 void cgo_ring_buf_batch_wake(struct rb_batch *b);
 void cgo_ring_buf_batch_clear_wake(struct rb_batch *b);
+void *cgo_bpf_map_mmaped(struct bpf_map *map, size_t *size);
 int cgo_ring_buf_batch_poll(struct ring_buffer *rb, struct rb_batch *b, int timeout_ms, size_t max);
 
 #endif

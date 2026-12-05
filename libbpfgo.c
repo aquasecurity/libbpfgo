@@ -642,8 +642,11 @@ static int rb_batch_cb(void *ctx, void *data, size_t size)
         while (cap < need)
             cap *= 2;
         char *buf = realloc(b->buf, cap);
-        if (!buf)
-            return -ENOMEM; // libbpf moves past the record anyway: it is lost
+        if (!buf) {
+            // libbpf moves past the record anyway: it is lost, count it
+            b->lost++;
+            return -ENOMEM;
+        }
         b->buf = buf;
         b->cap = cap;
     }
@@ -655,6 +658,20 @@ static int rb_batch_cb(void *ctx, void *data, size_t size)
     b->n++;
     // Ends this consume; the record is already kept.
     return b->len >= RB_BATCH_MAX_BYTES ? -E2BIG : 0;
+}
+
+// The memory a global data map (.data, .bss) is mapped at, shared with the
+// BPF programs. NULL for any other map: one that is not an mmapable array
+// (struct_ops data is not shared with BPF; without kernel mmap support
+// libbpf clears BPF_F_MMAPABLE and keeps a private copy), or one mapped
+// read-only (.rodata, .kconfig), where a store would fault.
+void *cgo_bpf_map_mmaped(struct bpf_map *map, size_t *size)
+{
+    __u32 flags = bpf_map__map_flags(map);
+    if (bpf_map__type(map) != BPF_MAP_TYPE_ARRAY || !(flags & BPF_F_MMAPABLE) ||
+        (flags & BPF_F_RDONLY_PROG))
+        return NULL;
+    return bpf_map__initial_value(map, size);
 }
 
 // Opens the ring and adds an eventfd to its epoll set, so Stop can end a
