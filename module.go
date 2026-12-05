@@ -21,13 +21,14 @@ import (
 //
 
 type Module struct {
-	obj          *C.struct_bpf_object
-	links        []*BPFLink
-	perfBufs     []*PerfBuffer
-	ringBufs     []*RingBuffer
-	userRingBufs []*UserRingBuffer
-	elf          *elf.File
-	loaded       bool
+	obj           *C.struct_bpf_object
+	links         []*BPFLink
+	perfBufs      []*PerfBuffer
+	ringBufs      []*RingBuffer
+	batchRingBufs []*BatchRingBuffer
+	userRingBufs  []*UserRingBuffer
+	elf           *elf.File
+	loaded        bool
 }
 
 //
@@ -189,6 +190,9 @@ func (m *Module) Close() {
 		pb.Close()
 	}
 	for _, rb := range m.ringBufs {
+		rb.Close()
+	}
+	for _, rb := range m.batchRingBufs {
 		rb.Close()
 	}
 	for _, rb := range m.userRingBufs {

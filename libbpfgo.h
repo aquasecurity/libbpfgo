@@ -148,3 +148,13 @@ struct bpf_xdp_attach_opts *cgo_bpf_xdp_attach_opts_new(__u32 fd);
 void cgo_bpf_xdp_attach_opts_free(struct bpf_xdp_attach_opts *opts);
 
 #endif
+
+// Batched ring buffer: the callback appends [u32 size][record] to one block,
+// which Go copies once per poll instead of crossing into Go per record.
+struct rb_batch {
+    char *buf;
+    size_t len;
+    size_t cap;
+};
+struct ring_buffer *cgo_init_ring_buf_batch(int map_fd, struct rb_batch *b);
+int cgo_ring_buf_batch_poll(struct ring_buffer *rb, int timeout_ms, size_t max);

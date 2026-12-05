@@ -1,4 +1,5 @@
 #include "libbpfgo.h"
+#include <sys/epoll.h>
 
 extern void loggerCallback(enum libbpf_print_level level, char *output);
 extern void perfCallback(void *ctx, int cpu, void *data, __u32 size);
@@ -621,4 +622,48 @@ struct bpf_xdp_attach_opts *cgo_bpf_xdp_attach_opts_new(__u32 fd)
 void cgo_bpf_xdp_attach_opts_free(struct bpf_xdp_attach_opts *opts)
 {
     free(opts);
+}
+
+static int rb_batch_cb(void *ctx, void *data, size_t size)
+{
+    struct rb_batch *b = ctx;
+    size_t need = b->len + sizeof(__u32) + size;
+    if (need > b->cap) {
+        size_t cap = b->cap ? b->cap : 65536;
+        while (cap < need)
+            cap *= 2;
+        char *buf = realloc(b->buf, cap);
+        if (!buf)
+            return -ENOMEM;
+        b->buf = buf;
+        b->cap = cap;
+    }
+    __u32 sz = size;
+    memcpy(b->buf + b->len, &sz, sizeof(sz));
+    memcpy(b->buf + b->len + sizeof(sz), data, size);
+    b->len = need;
+    return 0;
+}
+
+struct ring_buffer *cgo_init_ring_buf_batch(int map_fd, struct rb_batch *b)
+{
+    struct ring_buffer *rb = ring_buffer__new(map_fd, rb_batch_cb, b, NULL);
+    if (!rb) {
+        int saved_errno = errno;
+        fprintf(stderr, "Failed to initialize ring buffer: %s\n", strerror(errno));
+        errno = saved_errno;
+        return NULL;
+    }
+    return rb;
+}
+
+// Producers write without waking us (BPF_RB_NO_WAKEUP) unless a lot of data
+// is pending, so an epoll timeout is the normal path: always consume after
+// it. Consume at most max records, so a busy ring still returns to Go.
+int cgo_ring_buf_batch_poll(struct ring_buffer *rb, int timeout_ms, size_t max)
+{
+    struct epoll_event ev;
+    if (epoll_wait(ring_buffer__epoll_fd(rb), &ev, 1, timeout_ms) < 0 && errno != EINTR)
+        return -errno;
+    return ring_buffer__consume_n(rb, max);
 }
