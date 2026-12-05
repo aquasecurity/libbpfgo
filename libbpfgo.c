@@ -633,8 +633,11 @@ static int rb_batch_cb(void *ctx, void *data, size_t size)
         while (cap < need)
             cap *= 2;
         char *buf = realloc(b->buf, cap);
-        if (!buf)
+        if (!buf) {
+            // libbpf moves past the record anyway: it is lost, count it
+            b->lost++;
             return -ENOMEM;
+        }
         b->buf = buf;
         b->cap = cap;
     }
@@ -643,6 +646,13 @@ static int rb_batch_cb(void *ctx, void *data, size_t size)
     memcpy(b->buf + b->len + sizeof(sz), data, size);
     b->len = need;
     return 0;
+}
+
+// The memory a loaded global data map (.data, .bss) is mapped at, shared
+// with the BPF programs; NULL when the map is not mmapable.
+void *cgo_bpf_map_mmaped(struct bpf_map *map, size_t *size)
+{
+    return bpf_map__initial_value(map, size);
 }
 
 struct ring_buffer *cgo_init_ring_buf_batch(int map_fd, struct rb_batch *b)

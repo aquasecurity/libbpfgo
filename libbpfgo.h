@@ -155,6 +155,8 @@ struct rb_batch {
     char *buf;
     size_t len;
     size_t cap;
+    __u64 lost; // records dropped because the block could not grow
 };
 struct ring_buffer *cgo_init_ring_buf_batch(int map_fd, struct rb_batch *b);
+void *cgo_bpf_map_mmaped(struct bpf_map *map, size_t *size);
 int cgo_ring_buf_batch_poll(struct ring_buffer *rb, int timeout_ms, size_t max);
