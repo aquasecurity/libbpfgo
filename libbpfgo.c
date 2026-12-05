@@ -1,4 +1,8 @@
 #include "libbpfgo.h"
+#include <sys/epoll.h>
+#include <limits.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
 
 extern void loggerCallback(enum libbpf_print_level level, char *output);
 extern void perfCallback(void *ctx, int cpu, void *data, __u32 size);
@@ -621,4 +625,111 @@ struct bpf_xdp_attach_opts *cgo_bpf_xdp_attach_opts_new(__u32 fd)
 void cgo_bpf_xdp_attach_opts_free(struct bpf_xdp_attach_opts *opts)
 {
     free(opts);
+}
+
+// A batch stops growing once it holds this many bytes, so its length
+// always fits the C int that C.GoBytes takes: a record is under 1 GiB.
+#define RB_BATCH_MAX_BYTES (64 << 20)
+
+static int rb_batch_cb(void *ctx, void *data, size_t size)
+{
+    struct rb_batch *b = ctx;
+    // Each entry is padded to 4 bytes, so every size prefix is aligned.
+    size_t padded = (size + 3) & ~(size_t) 3;
+    size_t need = b->len + sizeof(__u32) + padded;
+    if (need > b->cap) {
+        size_t cap = b->cap ? b->cap : 65536;
+        while (cap < need)
+            cap *= 2;
+        char *buf = realloc(b->buf, cap);
+        if (!buf)
+            return -ENOMEM; // libbpf moves past the record anyway: it is lost
+        b->buf = buf;
+        b->cap = cap;
+    }
+    __u32 sz = size;
+    memcpy(b->buf + b->len, &sz, sizeof(sz));
+    memcpy(b->buf + b->len + sizeof(sz), data, size);
+    memset(b->buf + b->len + sizeof(sz) + size, 0, padded - size);
+    b->len = need;
+    b->n++;
+    // Ends this consume; the record is already kept.
+    return b->len >= RB_BATCH_MAX_BYTES ? -E2BIG : 0;
+}
+
+// Opens the ring and adds an eventfd to its epoll set, so Stop can end a
+// wait at once. Only cgo_ring_buf_batch_poll waits on that set: libbpf's
+// ring_buffer__poll would read the eventfd as a ring.
+struct ring_buffer *cgo_init_ring_buf_batch(int map_fd, struct rb_batch *b)
+{
+    int saved_errno;
+    struct epoll_event ev = {.events = EPOLLIN};
+    struct ring_buffer *rb = ring_buffer__new(map_fd, rb_batch_cb, b, NULL);
+    if (!rb) {
+        saved_errno = errno;
+        fprintf(stderr, "Failed to initialize ring buffer: %s\n", strerror(errno));
+        errno = saved_errno;
+        return NULL;
+    }
+    b->stop_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (b->stop_fd < 0)
+        goto err;
+    if (epoll_ctl(ring_buffer__epoll_fd(rb), EPOLL_CTL_ADD, b->stop_fd, &ev) < 0)
+        goto err;
+    return rb;
+err:
+    saved_errno = errno;
+    if (b->stop_fd >= 0)
+        close(b->stop_fd);
+    ring_buffer__free(rb);
+    errno = saved_errno;
+    return NULL;
+}
+
+void cgo_free_ring_buf_batch(struct ring_buffer *rb, struct rb_batch *b)
+{
+    ring_buffer__free(rb);
+    close(b->stop_fd);
+    free(b->buf);
+    free(b);
+}
+
+// Wakes a poll waiting in epoll_wait (Stop), or clears that wakeup (Poll).
+void cgo_ring_buf_batch_wake(struct rb_batch *b)
+{
+    __u64 one = 1;
+    if (write(b->stop_fd, &one, sizeof(one)) < 0) {
+        // EAGAIN: the counter is full, so a wakeup is already pending
+    }
+}
+
+void cgo_ring_buf_batch_clear_wake(struct rb_batch *b)
+{
+    __u64 v;
+    if (read(b->stop_fd, &v, sizeof(v)) < 0) {
+        // EAGAIN: no wakeup pending
+    }
+}
+
+// Producers write without waking us (BPF_RB_NO_WAKEUP) unless a lot of data
+// is pending, so an epoll timeout is the normal path: always consume after
+// it. Consume at most max records, or RB_BATCH_MAX_BYTES, so a busy ring
+// still returns to Go. A batch cut short by either limit sets b->more: the
+// ring still holds records, so the next poll should not wait. Returns the
+// records gathered, or -errno.
+int cgo_ring_buf_batch_poll(struct ring_buffer *rb, struct rb_batch *b, int timeout_ms, size_t max)
+{
+    struct epoll_event ev;
+    if (epoll_wait(ring_buffer__epoll_fd(rb), &ev, 1, timeout_ms) < 0 && errno != EINTR)
+        return -errno;
+    b->n = 0;
+    b->more = 0;
+    int ret = ring_buffer__consume_n(rb, max);
+    if (ret == -E2BIG) {
+        ret = b->n > INT_MAX ? INT_MAX : (int) b->n;
+        b->more = 1;
+    } else if (ret > 0 && (size_t) ret >= max) {
+        b->more = 1;
+    }
+    return ret;
 }
