@@ -35,25 +35,25 @@ jobs:
 
       - name: Install staticcheck
         run: |
-          go install honnef.co/go/tools/cmd/staticcheck@ff63afafc529279f454e02f1d060210bd4263951 # 2026.1 (v0.7.0)
+          go install honnef.co/go/tools/cmd/staticcheck@54455593555daf6bfcf3c480faaada7de3145357 # 2026.2.2 (v0.8.2)
           sudo cp ${HOME}/go/bin/staticcheck /usr/bin/
         shell: bash
 
       - name: Install revive
         run: |
-          go install github.com/mgechev/revive@815ffde4de8dcb31a2de91efd6c6795d75e24380 # v1.15.0
+          go install github.com/mgechev/revive@a13d6ab1804751f8f4f964fb1154d057fc9c9ff6 # v1.17.1
           sudo cp ${HOME}/go/bin/revive /usr/bin/
         shell: bash
 
       - name: Install goimports-reviser
         run: |
-          go install github.com/incu6us/goimports-reviser/v3@fa5587e51ba33c58734984cb41370a5b2582d5b7 # v3.12.6
+          go install github.com/incu6us/goimports-reviser/v3@d9b1304ab6d074ac95f1733de2525b93542c48df # v3.13.2
           sudo cp ${HOME}/go/bin/goimports-reviser /usr/bin/
         shell: bash
 
       - name: Install errcheck
         run: |
-          go install github.com/kisielk/errcheck@4d54a96416c48063572cc1c24ae072fff58a63b4 # v1.20.0
+          go install github.com/kisielk/errcheck@5b0fd2abf7053216849f0c9bdbf57bf61e42abcd # v1.30.0
           sudo cp ${HOME}/go/bin/errcheck /usr/bin/
         shell: bash
 
@@ -85,6 +85,7 @@ jobs:
             "1.23",
             "1.24",
             "1.25",
+            "1.26",
             "stable",
           ]
     steps:
@@ -118,6 +119,7 @@ jobs:
             "1.23",
             "1.24",
             "1.25",
+            "1.26",
             "stable",
           ]
     steps:
