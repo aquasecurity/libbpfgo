@@ -4,6 +4,7 @@ import "C"
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 	"sync"
@@ -217,6 +218,23 @@ func testInitErrors() {
 			common.Error(fmt.Errorf("WakeWhenIdle: no error for offset %d", off))
 		}
 	}
+	// 0 would busy-loop, a negative or narrowed-negative one wait forever.
+	tooBig := int64(math.MaxInt32) + 1 // a variable: on 32-bit int it wraps
+	for _, ms := range []int{0, -1, int(tooBig)} {
+		if err := rb.WakeWhenIdle(idleMap, 0, ms); err == nil {
+			common.Error(fmt.Errorf("WakeWhenIdle: no error for idle timeout %d ms", ms))
+		}
+	}
+
+	// Close closes an owned channel even if the reader never polled, so a
+	// consumer ranging over it ends.
+	ch := make(chan []byte)
+	unpolled := newReader(ch, true)
+	unpolled.Close()
+	expectClosed(ch)
+	if err := unpolled.WakeWhenIdle(idleMap, 0, idleWaitMs); err == nil {
+		common.Error(fmt.Errorf("WakeWhenIdle: no error on a closed reader"))
+	}
 }
 
 // testLargeBurst queues more records than one batch takes (4096) and more
@@ -331,14 +349,12 @@ func testWakeWhenIdle() {
 
 	// The reader really sleeps: a record that does not force a wakeup
 	// waits for the idle timeout instead of the next poll period.
+	// Only the upper bound is fixed: when the reader's wait started is not
+	// known here, so the record may come before the full idle timeout.
 	setConfig(1, true)
-	start := time.Now()
 	getppid(1)
 	expectNoRecord(ch, idleWaitMs/4*time.Millisecond)
 	receive(ch, 1, idleWaitMs*time.Millisecond)
-	if d := time.Since(start); d < idleWaitMs/2*time.Millisecond {
-		common.Error(fmt.Errorf("unforced record took %v, want about the %d ms idle timeout", d, idleWaitMs))
-	}
 	waitFlag(1)
 
 	for i := 0; i < 3; i++ {
@@ -374,7 +390,7 @@ func testWakeWhenIdle() {
 
 	// Stop wakes a reader that waits for its idle timeout, and clears the
 	// flag.
-	start = time.Now()
+	start := time.Now()
 	rb.Stop()
 	if d := time.Since(start); d > idleWaitMs/4*time.Millisecond {
 		common.Error(fmt.Errorf("Stop took %v on a sleeping reader", d))
@@ -476,6 +492,17 @@ func testModuleCloseShared() {
 		common.Error(fmt.Errorf("Module.Close blocked"))
 	}
 	expectClosed(shared)
+
+	// The module freed its maps: a reader of it must not touch idle2.
+	if err := owner.WakeWhenIdle(idle2, 0, idleWaitMs); err == nil {
+		common.Error(fmt.Errorf("WakeWhenIdle: no error after Module.Close"))
+	}
+	// A live reader given that freed map refuses it without reading it.
+	live := newReader(make(chan []byte), true)
+	if err := live.WakeWhenIdle(idle2, 0, idleWaitMs); err == nil {
+		common.Error(fmt.Errorf("WakeWhenIdle: no error for a closed module's map"))
+	}
+	live.Close()
 }
 
 // testBatchCap keeps the ring full from several threads, so the reader
