@@ -1,0 +1,83 @@
+//+build ignore
+
+#include <vmlinux.h>
+
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_tracing.h>
+
+// Missing from selftest/common/vmlinux.h; values from uapi/linux/bpf.h.
+#define BPF_RB_NO_WAKEUP    (1ULL << 0)
+#define BPF_RB_FORCE_WAKEUP (1ULL << 1)
+
+#define MAX_BURST  512
+#define MAX_RECORD 2048
+
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 1 << 24);
+} events SEC(".maps");
+
+struct config {
+    __u32 tgid;  // only this process triggers records
+    __u32 count; // records per getppid() call
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct config);
+} config SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u8[MAX_RECORD]);
+} scratch SEC(".maps");
+
+// Set by the reader through WakeWhenIdle while the ring is idle. It sits
+// alone in its own section, so its offset in the map is 0.
+__u32 rb_idle SEC(".data.idle") = 0;
+
+__u64 seq = 0;
+
+// A record is [seq][...][~seq], with a size that varies with seq, so the
+// reader can check order, length and both ends of every record.
+static __always_inline __u32 record_size(__u64 s)
+{
+    return 16 + (s * 37 % 127) * 16; // 16..2032
+}
+
+SEC("tp/syscalls/sys_enter_getppid")
+int trigger(void *ctx)
+{
+    __u32 zero = 0;
+    struct config *cfg = bpf_map_lookup_elem(&config, &zero);
+    if (!cfg || (bpf_get_current_pid_tgid() >> 32) != cfg->tgid)
+        return 0;
+
+    __u8 *buf = bpf_map_lookup_elem(&scratch, &zero);
+    if (!buf)
+        return 0;
+
+    for (__u32 i = 0; i < MAX_BURST; i++) {
+        if (i >= cfg->count)
+            break;
+
+        __u64 s = seq++;
+        __u32 size = record_size(s) & (MAX_RECORD - 1);
+        if (size < 16)
+            return 0;
+
+        *(__u64 *) buf = s;
+        __u32 tail = (size - 8) & (MAX_RECORD - 8); // keeps tail + 8 inside buf
+        *(__u64 *) (buf + tail) = ~s;
+
+        __u64 flags = *(volatile __u32 *) &rb_idle ? BPF_RB_FORCE_WAKEUP : BPF_RB_NO_WAKEUP;
+        bpf_ringbuf_output(&events, buf, size, flags);
+    }
+    return 0;
+}
+
+char LICENSE[] SEC("license") = "Dual BSD/GPL";
