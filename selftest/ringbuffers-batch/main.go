@@ -25,6 +25,7 @@ type config struct {
 	Tgid    uint32
 	Count   uint32
 	NoForce uint32
+	Ring2   uint32
 }
 
 var (
@@ -39,8 +40,12 @@ func setConfig(count uint32, noForce bool) {
 	if noForce {
 		cfg.NoForce = 1
 	}
+	writeConfig(configMap, cfg)
+}
+
+func writeConfig(m *bpf.BPFMap, cfg config) {
 	key := uint32(0)
-	if err := configMap.Update(unsafe.Pointer(&key), unsafe.Pointer(&cfg)); err != nil {
+	if err := m.Update(unsafe.Pointer(&key), unsafe.Pointer(&cfg)); err != nil {
 		common.Error(err)
 	}
 }
@@ -78,13 +83,14 @@ func resetOutputFails() {
 }
 
 func expectClosed(ch chan []byte) {
+	_, _, line, _ := runtime.Caller(1)
 	select {
 	case b, ok := <-ch:
 		if ok {
-			common.Error(fmt.Errorf("unexpected record of %d bytes, want a closed channel", len(b)))
+			common.Error(fmt.Errorf("line %d: unexpected record of %d bytes, want a closed channel", line, len(b)))
 		}
 	case <-time.After(time.Second):
-		common.Error(fmt.Errorf("channel left open"))
+		common.Error(fmt.Errorf("line %d: channel left open", line))
 	}
 }
 
@@ -97,14 +103,16 @@ func idleFlag() uint32 {
 	return *(*uint32)(unsafe.Pointer(&v[0]))
 }
 
-// u64 reads a native-endian u64, as BPF wrote it (binary.NativeEndian
-// needs Go 1.21; CI builds the selftests from Go 1.18).
+// u64 reads a native-endian u64, as BPF wrote it, from any alignment
+// (binary.NativeEndian needs Go 1.21; CI builds the selftests from 1.18).
 func u64(b []byte) uint64 {
-	return *(*uint64)(unsafe.Pointer(&b[0]))
+	var v uint64
+	copy((*[8]byte)(unsafe.Pointer(&v))[:], b)
+	return v
 }
 
 func recordSize(s uint64) int {
-	return int(16 + (s*37%127)*16)
+	return int(16 + s*37%2017)
 }
 
 // check validates one record and returns its sequence number.
@@ -126,6 +134,11 @@ func check(b []byte, want uint64, haveWant bool) uint64 {
 	// overwriting the record after it.
 	if cap(b) != len(b) {
 		common.Error(fmt.Errorf("seq %d: cap %d != len %d", s, cap(b), len(b)))
+	}
+	// Each entry is padded, so a record after one of odd size still starts
+	// 4-byte aligned, as its size prefix before it is.
+	if p := uintptr(unsafe.Pointer(&b[0])); p%4 != 0 {
+		common.Error(fmt.Errorf("seq %d: record at %#x is not 4-byte aligned", s, p))
 	}
 	return s
 }
@@ -153,6 +166,22 @@ func expectNoRecord(ch chan []byte, wait time.Duration) {
 		common.Error(fmt.Errorf("unexpected record of %d bytes", len(b)))
 	case <-time.After(wait):
 	}
+}
+
+// drainRing empties the events ring with a reader of its own, so records a
+// test left behind do not reach the next test's reader.
+func drainRing() {
+	ch := make(chan []byte, 4096)
+	rb := newReader(ch, true)
+	rb.Poll(pollMs)
+	for drained := false; !drained; {
+		select {
+		case <-ch:
+		case <-time.After(5 * pollMs * time.Millisecond):
+			drained = true
+		}
+	}
+	rb.Close()
 }
 
 func newReader(ch chan []byte, closeOnStop bool) *bpf.BatchRingBuffer {
@@ -265,6 +294,7 @@ func testStopUnread() {
 		common.Error(fmt.Errorf("Stop blocked with an unread channel"))
 	}
 	rb.Close()
+	drainRing() // what the stopped reader left in the ring
 }
 
 // testWakeWhenIdle checks that an idle reader sets the flag, that records
@@ -290,6 +320,14 @@ func testWakeWhenIdle() {
 	}
 
 	waitFlag(1)
+
+	// One wakeup right after falling asleep is not two close wakeups: the
+	// reader stays asleep.
+	trigger(1, 1)
+	receive(ch, 1, idleWaitMs/4*time.Millisecond)
+	if f := idleFlag(); f != 1 {
+		common.Error(fmt.Errorf("one wakeup ended idle mode: flag %d", f))
+	}
 
 	// The reader really sleeps: a record that does not force a wakeup
 	// waits for the idle timeout instead of the next poll period.
@@ -333,6 +371,111 @@ func testWakeWhenIdle() {
 		}
 	}
 	waitFlag(1)
+
+	// Stop wakes a reader that waits for its idle timeout, and clears the
+	// flag.
+	start = time.Now()
+	rb.Stop()
+	if d := time.Since(start); d > idleWaitMs/4*time.Millisecond {
+		common.Error(fmt.Errorf("Stop took %v on a sleeping reader", d))
+	}
+	if f := idleFlag(); f != 0 {
+		common.Error(fmt.Errorf("Stop left the idle flag at %d", f))
+	}
+}
+
+// testLifecycle checks that Poll and WakeWhenIdle refuse the states where
+// they would race, crash or send on a closed channel.
+func testLifecycle() {
+	ch := make(chan []byte, 16)
+	rb := newReader(ch, true)
+	rb.Poll(pollMs)
+	rb.Poll(pollMs) // ignored: already polling
+	if err := rb.WakeWhenIdle(idleMap, 0, idleWaitMs); err == nil {
+		common.Error(fmt.Errorf("WakeWhenIdle: no error after Poll"))
+	}
+	trigger(2, 1)
+	receive(ch, 2, time.Second)
+	rb.Stop()
+	expectClosed(ch)
+
+	// A new Poll would send on the closed channel and panic.
+	rb.Poll(pollMs)
+	trigger(2, 1)
+	time.Sleep(5 * pollMs * time.Millisecond)
+
+	rb.Close()
+
+	// A reader that does not own its channel: only the Close check keeps
+	// Poll from polling a freed ring.
+	sharer := newReader(make(chan []byte, 16), false)
+	sharer.Close()
+	sharer.Poll(pollMs)
+	time.Sleep(5 * pollMs * time.Millisecond)
+	sharer.Stop()
+}
+
+// testModuleCloseShared checks that Module.Close halts every batch reader
+// before closing a channel: here the owner is registered first, and the
+// other reader is blocked sending on their shared channel.
+func testModuleCloseShared() {
+	setConfig(0, false) // this module's program also runs on getppid
+	m2, err := bpf.NewModuleFromFile("main.bpf.o")
+	if err != nil {
+		common.Error(err)
+	}
+	if err = m2.BPFLoadObject(); err != nil {
+		common.Error(err)
+	}
+	prog, err := m2.GetProgram("trigger")
+	if err != nil {
+		common.Error(err)
+	}
+	if _, err = prog.AttachGeneric(); err != nil {
+		common.Error(err)
+	}
+	cfg2, err := m2.GetMap("config")
+	if err != nil {
+		common.Error(err)
+	}
+	idle2, err := m2.GetMap(".data.idle")
+	if err != nil {
+		common.Error(err)
+	}
+
+	// The flag must belong to the reader's module, which keeps it mapped.
+	other := newReader(make(chan []byte), true)
+	if err := other.WakeWhenIdle(idle2, 0, idleWaitMs); err == nil {
+		common.Error(fmt.Errorf("WakeWhenIdle: no error for a map of another module"))
+	}
+	other.Close()
+
+	shared := make(chan []byte) // never read
+	owner, err := m2.InitBatchRingBuf("events", shared, true)
+	if err != nil {
+		common.Error(err)
+	}
+	sharer, err := m2.InitBatchRingBuf("events2", shared, false)
+	if err != nil {
+		common.Error(err)
+	}
+	owner.Poll(pollMs)
+	sharer.Poll(pollMs)
+	writeConfig(cfg2, config{Tgid: uint32(os.Getpid()), Count: 10, Ring2: 1})
+	getppid(1)
+	time.Sleep(5 * pollMs * time.Millisecond) // sharer is now blocked sending
+
+	done := make(chan struct{})
+	go func() {
+		m2.Close() // panics if the owner closes the channel first
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		common.Error(fmt.Errorf("Module.Close blocked"))
+	}
+	expectClosed(shared)
 }
 
 // testBatchCap keeps the ring full from several threads, so the reader
@@ -382,6 +525,11 @@ func testBatchCap() {
 	close(stop)
 	wg.Wait()
 
+	// Drain the ring, so later readers of it start empty.
+	for last := int64(-1); atomic.LoadInt64(&got) != last; {
+		last = atomic.LoadInt64(&got)
+		time.Sleep(5 * pollMs * time.Millisecond)
+	}
 	rb.Stop()
 	<-counted
 	// The producers filled the ring on purpose; seq is shared by their
@@ -429,6 +577,8 @@ func main() {
 	testStopUnread()
 	testWakeWhenIdle()
 	testBatchCap()
+	testLifecycle()
+	testModuleCloseShared()
 
 	// Stop and Close in any order and any number of times; Module.Close
 	// (deferred) closes the reader once more.

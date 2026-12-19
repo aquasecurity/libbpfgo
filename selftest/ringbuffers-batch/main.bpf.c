@@ -17,10 +17,17 @@ struct {
     __uint(max_entries, 1 << 24);
 } events SEC(".maps");
 
+// A second ring, for two readers that share one channel.
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 1 << 20);
+} events2 SEC(".maps");
+
 struct config {
     __u32 tgid;     // only this process triggers records
     __u32 count;    // records per getppid() call
     __u32 no_force; // ignore rb_idle: never force a wakeup
+    __u32 ring2;    // submit to events2 instead of events
 };
 
 struct {
@@ -43,7 +50,7 @@ struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
     __uint(max_entries, 1);
     __type(key, __u32);
-    __type(value, __u8[MAX_RECORD]);
+    __type(value, __u8[MAX_RECORD + 8]);
 } scratch SEC(".maps");
 
 // Set by the reader through WakeWhenIdle while the ring is idle. It sits
@@ -56,11 +63,12 @@ __u64 seq = 0;
 // mapped read-only.
 const volatile __u32 max_burst = MAX_BURST;
 
-// A record is [seq][...][~seq], with a size that varies with seq, so the
-// reader can check order, length and both ends of every record.
+// A record is [seq][...][~seq], with a size that varies with seq and is
+// mostly not a multiple of 4, so the reader can check order, length, both
+// ends and alignment of every record.
 static __always_inline __u32 record_size(__u64 s)
 {
-    return 16 + (s * 37 % 127) * 16; // 16..2032
+    return 16 + s * 37 % 2017; // 16..2032
 }
 
 SEC("tp/syscalls/sys_enter_getppid")
@@ -86,13 +94,16 @@ int trigger(void *ctx)
             return 0;
 
         *(__u64 *) buf = s;
-        __u32 tail = (size - 8) & (MAX_RECORD - 8); // keeps tail + 8 inside buf
-        *(__u64 *) (buf + tail) = ~s;
+        __u64 ns = ~s;
+        __u32 tail = (size - 8) & (MAX_RECORD - 1);    // tail + 8 stays in buf
+        __builtin_memcpy(buf + tail, &ns, sizeof(ns)); // may be unaligned
 
         __u64 flags = BPF_RB_NO_WAKEUP;
         if (!cfg->no_force && *(volatile __u32 *) &rb_idle)
             flags = BPF_RB_FORCE_WAKEUP;
-        if (bpf_ringbuf_output(&events, buf, size, flags) < 0)
+        long ret = cfg->ring2 ? bpf_ringbuf_output(&events2, buf, size, flags)
+                              : bpf_ringbuf_output(&events, buf, size, flags);
+        if (ret < 0)
             __sync_fetch_and_add(fails, 1);
     }
     return 0;
