@@ -1,4 +1,8 @@
 #include "libbpfgo.h"
+#include <sys/epoll.h>
+#include <limits.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
 
 extern void loggerCallback(enum libbpf_print_level level, char *output);
 extern void perfCallback(void *ctx, int cpu, void *data, __u32 size);
@@ -621,4 +625,141 @@ struct bpf_xdp_attach_opts *cgo_bpf_xdp_attach_opts_new(__u32 fd)
 void cgo_bpf_xdp_attach_opts_free(struct bpf_xdp_attach_opts *opts)
 {
     free(opts);
+}
+
+// A batch stops growing once it holds this many bytes, so its length
+// always fits the C int that C.GoBytes takes: a record is under 1 GiB.
+#define RB_BATCH_MAX_BYTES (64 << 20)
+
+// Returned by the callback once the batch is full. Any negative return ends
+// ring_buffer__consume (libbpf 1.0 and later) after moving the consumer past
+// that record, which the batch already holds; b->full tells this apart from
+// a real error.
+#define RB_BATCH_FULL (-E2BIG)
+
+static int rb_batch_cb(void *ctx, void *data, size_t size)
+{
+    struct rb_batch *b = ctx;
+    // An entry is an 8-byte header ([u32 size][u32 0]) and the record
+    // padded to 8 bytes, so every record keeps the 8-byte alignment the
+    // kernel gives it in the ring.
+    size_t padded = (size + 7) & ~(size_t) 7;
+    size_t need = b->len + RB_BATCH_HDR_SZ + padded;
+    if (need > b->cap) {
+        size_t cap = b->cap ? b->cap : 65536;
+        while (cap < need)
+            cap *= 2;
+        char *buf = realloc(b->buf, cap);
+        if (!buf) {
+            // libbpf moves past the record anyway: it is lost, count it
+            b->lost++;
+            return -ENOMEM;
+        }
+        b->buf = buf;
+        b->cap = cap;
+    }
+    __u32 hdr[2] = {size, 0};
+    memcpy(b->buf + b->len, hdr, sizeof(hdr));
+    memcpy(b->buf + b->len + RB_BATCH_HDR_SZ, data, size);
+    memset(b->buf + b->len + RB_BATCH_HDR_SZ + size, 0, padded - size);
+    b->len = need;
+    b->n++;
+    if (b->n >= b->max || b->len >= RB_BATCH_MAX_BYTES) {
+        b->full = 1;
+        return RB_BATCH_FULL;
+    }
+    return 0;
+}
+
+// The memory a global data map (.data, .bss) is mapped at, shared with the
+// BPF programs. NULL for any other map: one that is not an mmapable array
+// (struct_ops data is not shared with BPF; without kernel mmap support
+// libbpf clears BPF_F_MMAPABLE and keeps a private copy), or one mapped
+// read-only (.rodata, .kconfig), where a store would fault.
+void *cgo_bpf_map_mmaped(struct bpf_map *map, size_t *size)
+{
+    __u32 flags = bpf_map__map_flags(map);
+    if (bpf_map__type(map) != BPF_MAP_TYPE_ARRAY || !(flags & BPF_F_MMAPABLE) ||
+        (flags & BPF_F_RDONLY_PROG))
+        return NULL;
+    return bpf_map__initial_value(map, size);
+}
+
+// Opens the ring and adds an eventfd to its epoll set, so Stop can end a
+// wait at once. Only cgo_ring_buf_batch_poll waits on that set: libbpf's
+// ring_buffer__poll would read the eventfd as a ring.
+struct ring_buffer *cgo_init_ring_buf_batch(int map_fd, struct rb_batch *b)
+{
+    int saved_errno;
+    struct epoll_event ev = {.events = EPOLLIN};
+    struct ring_buffer *rb = ring_buffer__new(map_fd, rb_batch_cb, b, NULL);
+    if (!rb) {
+        saved_errno = errno;
+        fprintf(stderr, "Failed to initialize ring buffer: %s\n", strerror(errno));
+        errno = saved_errno;
+        return NULL;
+    }
+    b->stop_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (b->stop_fd < 0)
+        goto err;
+    if (epoll_ctl(ring_buffer__epoll_fd(rb), EPOLL_CTL_ADD, b->stop_fd, &ev) < 0)
+        goto err;
+    return rb;
+err:
+    saved_errno = errno;
+    if (b->stop_fd >= 0)
+        close(b->stop_fd);
+    ring_buffer__free(rb);
+    errno = saved_errno;
+    return NULL;
+}
+
+void cgo_free_ring_buf_batch(struct ring_buffer *rb, struct rb_batch *b)
+{
+    ring_buffer__free(rb);
+    close(b->stop_fd);
+    free(b->buf);
+    free(b);
+}
+
+// Wakes a poll waiting in epoll_wait (Stop), or clears that wakeup (Poll).
+void cgo_ring_buf_batch_wake(struct rb_batch *b)
+{
+    __u64 one = 1;
+    if (write(b->stop_fd, &one, sizeof(one)) < 0) {
+        // EAGAIN: the counter is full, so a wakeup is already pending
+    }
+}
+
+void cgo_ring_buf_batch_clear_wake(struct rb_batch *b)
+{
+    __u64 v;
+    if (read(b->stop_fd, &v, sizeof(v)) < 0) {
+        // EAGAIN: no wakeup pending
+    }
+}
+
+// Producers write without waking us (BPF_RB_NO_WAKEUP) unless a lot of data
+// is pending, so an epoll timeout is the normal path: always consume after
+// it. Consume at most max records, or RB_BATCH_MAX_BYTES, so a busy ring
+// still returns to Go. The callback enforces both limits, so this needs only
+// ring_buffer__consume (libbpf 0.0.9), not ring_buffer__consume_n (1.5). A
+// batch cut short by either limit sets b->more: the ring still holds
+// records, so the next poll should not wait. Returns the records gathered,
+// or -errno.
+int cgo_ring_buf_batch_poll(struct ring_buffer *rb, struct rb_batch *b, int timeout_ms, size_t max)
+{
+    struct epoll_event ev;
+    if (epoll_wait(ring_buffer__epoll_fd(rb), &ev, 1, timeout_ms) < 0 && errno != EINTR)
+        return -errno;
+    b->n = 0;
+    b->max = max ? max : 1;
+    b->full = 0;
+    b->more = 0;
+    int ret = ring_buffer__consume(rb);
+    if (b->full) {
+        ret = b->n > INT_MAX ? INT_MAX : (int) b->n;
+        b->more = 1;
+    }
+    return ret;
 }
