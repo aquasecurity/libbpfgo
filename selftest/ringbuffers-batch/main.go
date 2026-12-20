@@ -174,7 +174,7 @@ func expectNoRecord(ch chan []byte, wait time.Duration) {
 func drainRing() {
 	ch := make(chan []byte, 4096)
 	rb := newReader(ch, true)
-	rb.Poll(pollMs)
+	startPoll(rb)
 	for drained := false; !drained; {
 		select {
 		case <-ch:
@@ -183,6 +183,13 @@ func drainRing() {
 		}
 	}
 	rb.Close()
+}
+
+func startPoll(rb *bpf.BatchRingBuffer) {
+	_, _, line, _ := runtime.Caller(1)
+	if err := rb.Poll(pollMs); err != nil {
+		common.Error(fmt.Errorf("line %d: %w", line, err))
+	}
 }
 
 func newReader(ch chan []byte, closeOnStop bool) *bpf.BatchRingBuffer {
@@ -226,6 +233,14 @@ func testInitErrors() {
 		}
 	}
 
+	// Poll(0) would spin and Poll(-1) never wake for records submitted
+	// without a wakeup, so Stop would hang.
+	for _, ms := range []int{0, -1, int(tooBig)} {
+		if err := rb.Poll(ms); err == nil {
+			common.Error(fmt.Errorf("Poll: no error for timeout %d ms", ms))
+		}
+	}
+
 	// Close closes an owned channel even if the reader never polled, so a
 	// consumer ranging over it ends.
 	ch := make(chan []byte)
@@ -247,7 +262,7 @@ func testLargeBurst() {
 
 	trigger(perCall, calls)
 	checkNoOutputFails()
-	rb.Poll(pollMs)
+	startPoll(rb)
 	receive(ch, perCall*calls, 10*time.Second)
 	expectNoRecord(ch, 5*pollMs*time.Millisecond)
 
@@ -268,7 +283,7 @@ func testLargeBurst() {
 func testSharedChannel() {
 	ch := make(chan []byte, 16)
 	rb := newReader(ch, false)
-	rb.Poll(pollMs)
+	startPoll(rb)
 	trigger(2, 1)
 	receive(ch, 2, time.Second)
 	rb.Close()
@@ -283,7 +298,7 @@ func testSharedChannel() {
 	}
 
 	owner := newReader(ch, true)
-	owner.Poll(pollMs)
+	startPoll(owner)
 	trigger(2, 1)
 	receive(ch, 2, time.Second)
 	owner.Close()
@@ -296,7 +311,7 @@ func testStopUnread() {
 	ch := make(chan []byte)
 	rb := newReader(ch, true)
 	trigger(100, 1)
-	rb.Poll(pollMs)
+	startPoll(rb)
 	// After one receive from the unbuffered channel, the poll goroutine
 	// is sending the next record when Stop comes.
 	receive(ch, 1, time.Second)
@@ -325,7 +340,7 @@ func testWakeWhenIdle() {
 	if err := rb.WakeWhenIdle(idleMap, 0, idleWaitMs); err != nil {
 		common.Error(err)
 	}
-	rb.Poll(pollMs)
+	startPoll(rb)
 
 	waitFlag := func(want uint32) {
 		deadline := time.Now().Add(2 * time.Second)
@@ -405,8 +420,10 @@ func testWakeWhenIdle() {
 func testLifecycle() {
 	ch := make(chan []byte, 16)
 	rb := newReader(ch, true)
-	rb.Poll(pollMs)
-	rb.Poll(pollMs) // ignored: already polling
+	startPoll(rb)
+	if err := rb.Poll(pollMs); err == nil {
+		common.Error(fmt.Errorf("Poll: no error while already polling"))
+	}
 	if err := rb.WakeWhenIdle(idleMap, 0, idleWaitMs); err == nil {
 		common.Error(fmt.Errorf("WakeWhenIdle: no error after Poll"))
 	}
@@ -416,7 +433,9 @@ func testLifecycle() {
 	expectClosed(ch)
 
 	// A new Poll would send on the closed channel and panic.
-	rb.Poll(pollMs)
+	if err := rb.Poll(pollMs); err == nil {
+		common.Error(fmt.Errorf("Poll: no error after Stop closed the channel"))
+	}
 	trigger(2, 1)
 	time.Sleep(5 * pollMs * time.Millisecond)
 
@@ -426,7 +445,9 @@ func testLifecycle() {
 	// Poll from polling a freed ring.
 	sharer := newReader(make(chan []byte, 16), false)
 	sharer.Close()
-	sharer.Poll(pollMs)
+	if err := sharer.Poll(pollMs); err == nil {
+		common.Error(fmt.Errorf("Poll: no error on a closed reader"))
+	}
 	time.Sleep(5 * pollMs * time.Millisecond)
 	sharer.Stop()
 }
@@ -475,8 +496,8 @@ func testModuleCloseShared() {
 	if err != nil {
 		common.Error(err)
 	}
-	owner.Poll(pollMs)
-	sharer.Poll(pollMs)
+	startPoll(owner)
+	startPoll(sharer)
 	writeConfig(cfg2, config{Tgid: uint32(os.Getpid()), Count: 10, Ring2: 1})
 	getppid(1)
 	time.Sleep(5 * pollMs * time.Millisecond) // sharer is now blocked sending
@@ -528,7 +549,7 @@ func testBatchCap() {
 	}()
 
 	setConfig(512, false)
-	rb.Poll(pollMs)
+	startPoll(rb)
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	for i := 0; i < producers; i++ {
@@ -610,7 +631,7 @@ func main() {
 	// Stop and Close in any order and any number of times; Module.Close
 	// (deferred) closes the reader once more.
 	rb := newReader(make(chan []byte), true)
-	rb.Poll(pollMs)
+	startPoll(rb)
 	rb.Stop()
 	rb.Stop()
 	rb.Close()

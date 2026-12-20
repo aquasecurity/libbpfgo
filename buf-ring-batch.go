@@ -121,20 +121,25 @@ func (r *BatchRingBuffer) Err() error {
 }
 
 // Poll starts reading; timeout is the epoll wait in milliseconds, which
-// bounds the delivery delay of records submitted without a wakeup (at most
-// math.MaxInt32). It does nothing while the reader polls, after Close, or
-// after Stop closed the channel.
+// bounds the delivery delay of records submitted without a wakeup. It must
+// be from 1 to math.MaxInt32: 0 would spin, and a negative wait never ends
+// while producers submit without a wakeup. Poll refuses to start while the
+// reader polls, after Close, or after Stop closed the channel.
 //
 // Each poll returns to Go after batchMaxRecords records or 64 MiB, so
 // Stop takes effect while producers keep the ring full. Reservations the
 // producers discard do not count: libbpf skips them without a callback,
 // so a ring refilled with discards faster than it drains delays Stop.
-func (r *BatchRingBuffer) Poll(timeout int) {
-	if r.rb == nil || r.stop != nil || r.chClosed {
-		return
-	}
-	if timeout > math.MaxInt32 {
-		timeout = math.MaxInt32 // a C int: larger would wrap negative, an endless wait
+func (r *BatchRingBuffer) Poll(timeout int) error {
+	switch {
+	case timeout < 1 || timeout > math.MaxInt32:
+		return fmt.Errorf("poll timeout %d ms is not a positive C int", timeout)
+	case r.rb == nil:
+		return errors.New("Poll on a closed reader")
+	case r.stop != nil:
+		return errors.New("Poll on a reader that already polls")
+	case r.chClosed:
+		return errors.New("Poll after Stop closed the channel")
 	}
 	C.cgo_ring_buf_batch_clear_wake(r.b) // left by an earlier Stop
 	atomic.StoreInt32(&r.pollErrno, 0)
@@ -145,6 +150,7 @@ func (r *BatchRingBuffer) Poll(timeout int) {
 		defer r.wg.Done()
 		r.poll(timeout)
 	}()
+	return nil
 }
 
 func (r *BatchRingBuffer) poll(timeout int) {
