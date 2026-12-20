@@ -33,6 +33,7 @@ type BatchRingBuffer struct {
 	wg          sync.WaitGroup
 	idle        *uint32 // in BPF global data; see WakeWhenIdle
 	idleTimeout int
+	pollErrno   int32 // atomic; errno of the last poll, 0 if it succeeded
 }
 
 // InitBatchRingBuf opens a batched reader for a ring buffer map. With
@@ -109,6 +110,16 @@ func (r *BatchRingBuffer) Lost() uint64 {
 	return atomic.LoadUint64(&r.lost)
 }
 
+// Err returns the error of the reader's last poll, or nil once a poll
+// succeeds. A failed poll does not end reading: the reader retries after
+// the poll timeout, so an error that persists here means it reads nothing.
+func (r *BatchRingBuffer) Err() error {
+	if errno := atomic.LoadInt32(&r.pollErrno); errno != 0 {
+		return fmt.Errorf("failed to poll ring buffer: %w", syscall.Errno(errno))
+	}
+	return nil
+}
+
 // Poll starts reading; timeout is the epoll wait in milliseconds, which
 // bounds the delivery delay of records submitted without a wakeup (at most
 // math.MaxInt32). It does nothing while the reader polls, after Close, or
@@ -126,6 +137,7 @@ func (r *BatchRingBuffer) Poll(timeout int) {
 		timeout = math.MaxInt32 // a C int: larger would wrap negative, an endless wait
 	}
 	C.cgo_ring_buf_batch_clear_wake(r.b) // left by an earlier Stop
+	atomic.StoreInt32(&r.pollErrno, 0)
 	r.stop = make(chan struct{})
 	r.polled = true
 	r.wg.Add(1)
@@ -146,10 +158,17 @@ func (r *BatchRingBuffer) poll(timeout int) {
 		case sleeping:
 			wait = r.idleTimeout
 		}
-		// An error (e.g. ENOMEM growing the batch) does not end reading:
-		// records gathered before it are still delivered, and the next poll
-		// retries after the timeout.
+		// An error ends this poll but not reading. With ENOMEM growing the
+		// batch, the record that failed is lost (counted by Lost) and those
+		// gathered before it are still delivered; an epoll error gathers
+		// nothing. Either way the next poll comes after the timeout, and Err
+		// reports the error until a poll succeeds.
 		ret := C.cgo_ring_buf_batch_poll(r.rb, r.b, C.int(wait), C.size_t(batchMaxRecords))
+		errno := int32(0)
+		if ret < 0 {
+			errno = int32(-ret)
+		}
+		atomic.StoreInt32(&r.pollErrno, errno)
 		if lost := uint64(r.b.lost); lost != 0 {
 			r.b.lost = 0
 			atomic.AddUint64(&r.lost, lost)
