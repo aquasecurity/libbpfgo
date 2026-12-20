@@ -19,7 +19,9 @@ import (
 
 // BatchRingBuffer reads a BPF ring buffer in batches: libbpf's callback
 // appends each record to one C block, and Go copies that block once per
-// poll and sends sub-slices of it on the channel.
+// poll and sends sub-slices of it on the channel. The records of a batch
+// share that one allocation, so keeping any record keeps the whole batch
+// in memory: copy the records you keep for long.
 type BatchRingBuffer struct {
 	lost        uint64 // atomic; first for 64-bit alignment on 32-bit platforms
 	rb          *C.struct_ring_buffer
@@ -38,9 +40,11 @@ type BatchRingBuffer struct {
 
 // InitBatchRingBuf opens a batched reader for a ring buffer map. With
 // closeOnStop the reader owns the channel and Stop closes it. A channel
-// shared with another reader must be owned by one of them only; a
-// PerfBuffer or RingBuffer always closes its channel, so a batch reader
-// sharing one with it must not close it.
+// shared with another reader must be owned by one of them only, and the
+// owner must be stopped last, after every reader sending on the channel
+// (Module.Close does that for its own readers); a PerfBuffer or RingBuffer
+// always closes its channel, so a batch reader sharing one with it must
+// not close it.
 func (m *Module) InitBatchRingBuf(mapName string, ch chan []byte, closeOnStop bool) (*BatchRingBuffer, error) {
 	bpfMap, err := m.GetMap(mapName)
 	if err != nil {
