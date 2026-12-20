@@ -155,6 +155,8 @@ struct rb_batch {
     size_t cap;
     __u64 lost;  // records dropped because the block could not grow
     size_t n;    // records gathered by the current poll
+    size_t max;  // records the current poll may gather
+    int full;    // the callback stopped the consume at a limit
     int more;    // the current poll stopped at a limit: records remain
     int stop_fd; // eventfd in the ring's epoll set, written by Stop
 };

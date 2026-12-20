@@ -631,6 +631,12 @@ void cgo_bpf_xdp_attach_opts_free(struct bpf_xdp_attach_opts *opts)
 // always fits the C int that C.GoBytes takes: a record is under 1 GiB.
 #define RB_BATCH_MAX_BYTES (64 << 20)
 
+// Returned by the callback once the batch is full. Any negative return ends
+// ring_buffer__consume (libbpf 1.0 and later) after moving the consumer past
+// that record, which the batch already holds; b->full tells this apart from
+// a real error.
+#define RB_BATCH_FULL (-E2BIG)
+
 static int rb_batch_cb(void *ctx, void *data, size_t size)
 {
     struct rb_batch *b = ctx;
@@ -656,8 +662,11 @@ static int rb_batch_cb(void *ctx, void *data, size_t size)
     memset(b->buf + b->len + sizeof(sz) + size, 0, padded - size);
     b->len = need;
     b->n++;
-    // Ends this consume; the record is already kept.
-    return b->len >= RB_BATCH_MAX_BYTES ? -E2BIG : 0;
+    if (b->n >= b->max || b->len >= RB_BATCH_MAX_BYTES) {
+        b->full = 1;
+        return RB_BATCH_FULL;
+    }
+    return 0;
 }
 
 // The memory a global data map (.data, .bss) is mapped at, shared with the
@@ -731,21 +740,23 @@ void cgo_ring_buf_batch_clear_wake(struct rb_batch *b)
 // Producers write without waking us (BPF_RB_NO_WAKEUP) unless a lot of data
 // is pending, so an epoll timeout is the normal path: always consume after
 // it. Consume at most max records, or RB_BATCH_MAX_BYTES, so a busy ring
-// still returns to Go. A batch cut short by either limit sets b->more: the
-// ring still holds records, so the next poll should not wait. Returns the
-// records gathered, or -errno.
+// still returns to Go. The callback enforces both limits, so this needs only
+// ring_buffer__consume (libbpf 0.0.9), not ring_buffer__consume_n (1.5). A
+// batch cut short by either limit sets b->more: the ring still holds
+// records, so the next poll should not wait. Returns the records gathered,
+// or -errno.
 int cgo_ring_buf_batch_poll(struct ring_buffer *rb, struct rb_batch *b, int timeout_ms, size_t max)
 {
     struct epoll_event ev;
     if (epoll_wait(ring_buffer__epoll_fd(rb), &ev, 1, timeout_ms) < 0 && errno != EINTR)
         return -errno;
     b->n = 0;
+    b->max = max ? max : 1;
+    b->full = 0;
     b->more = 0;
-    int ret = ring_buffer__consume_n(rb, max);
-    if (ret == -E2BIG) {
+    int ret = ring_buffer__consume(rb);
+    if (b->full) {
         ret = b->n > INT_MAX ? INT_MAX : (int) b->n;
-        b->more = 1;
-    } else if (ret > 0 && (size_t) ret >= max) {
         b->more = 1;
     }
     return ret;
