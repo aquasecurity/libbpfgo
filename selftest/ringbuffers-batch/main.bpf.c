@@ -64,7 +64,7 @@ __u64 seq = 0;
 const volatile __u32 max_burst = MAX_BURST;
 
 // A record is [seq][...][~seq], with a size that varies with seq and is
-// mostly not a multiple of 4, so the reader can check order, length, both
+// mostly not a multiple of 8, so the reader can check order, length, both
 // ends and alignment of every record.
 static __always_inline __u32 record_size(__u64 s)
 {

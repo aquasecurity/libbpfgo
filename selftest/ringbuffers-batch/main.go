@@ -104,8 +104,8 @@ func idleFlag() uint32 {
 	return *(*uint32)(unsafe.Pointer(&v[0]))
 }
 
-// u64 reads a native-endian u64, as BPF wrote it, from any alignment
-// (binary.NativeEndian needs Go 1.21; CI builds the selftests from 1.18).
+// u64 reads a native-endian u64, as BPF wrote it, from any alignment, such
+// as a record's tail (binary.NativeEndian needs Go 1.21; CI builds the selftests from 1.18).
 func u64(b []byte) uint64 {
 	var v uint64
 	copy((*[8]byte)(unsafe.Pointer(&v))[:], b)
@@ -121,7 +121,12 @@ func check(b []byte, want uint64, haveWant bool) uint64 {
 	if len(b) < 16 {
 		common.Error(fmt.Errorf("record too short: %d bytes", len(b)))
 	}
-	s := u64(b)
+	// Each entry is padded, so a record after one of odd size still starts
+	// 8-byte aligned, as it does in the ring, and its seq reads directly.
+	if p := uintptr(unsafe.Pointer(&b[0])); p%8 != 0 {
+		common.Error(fmt.Errorf("record at %#x is not 8-byte aligned", p))
+	}
+	s := *(*uint64)(unsafe.Pointer(&b[0]))
 	if haveWant && s != want {
 		common.Error(fmt.Errorf("record out of order: got seq %d, want %d", s, want))
 	}
@@ -135,11 +140,6 @@ func check(b []byte, want uint64, haveWant bool) uint64 {
 	// overwriting the record after it.
 	if cap(b) != len(b) {
 		common.Error(fmt.Errorf("seq %d: cap %d != len %d", s, cap(b), len(b)))
-	}
-	// Each entry is padded, so a record after one of odd size still starts
-	// 4-byte aligned, as its size prefix before it is.
-	if p := uintptr(unsafe.Pointer(&b[0])); p%4 != 0 {
-		common.Error(fmt.Errorf("seq %d: record at %#x is not 4-byte aligned", s, p))
 	}
 	return s
 }

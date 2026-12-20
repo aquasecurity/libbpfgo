@@ -640,9 +640,11 @@ void cgo_bpf_xdp_attach_opts_free(struct bpf_xdp_attach_opts *opts)
 static int rb_batch_cb(void *ctx, void *data, size_t size)
 {
     struct rb_batch *b = ctx;
-    // Each entry is padded to 4 bytes, so every size prefix is aligned.
-    size_t padded = (size + 3) & ~(size_t) 3;
-    size_t need = b->len + sizeof(__u32) + padded;
+    // An entry is an 8-byte header ([u32 size][u32 0]) and the record
+    // padded to 8 bytes, so every record keeps the 8-byte alignment the
+    // kernel gives it in the ring.
+    size_t padded = (size + 7) & ~(size_t) 7;
+    size_t need = b->len + RB_BATCH_HDR_SZ + padded;
     if (need > b->cap) {
         size_t cap = b->cap ? b->cap : 65536;
         while (cap < need)
@@ -656,10 +658,10 @@ static int rb_batch_cb(void *ctx, void *data, size_t size)
         b->buf = buf;
         b->cap = cap;
     }
-    __u32 sz = size;
-    memcpy(b->buf + b->len, &sz, sizeof(sz));
-    memcpy(b->buf + b->len + sizeof(sz), data, size);
-    memset(b->buf + b->len + sizeof(sz) + size, 0, padded - size);
+    __u32 hdr[2] = {size, 0};
+    memcpy(b->buf + b->len, hdr, sizeof(hdr));
+    memcpy(b->buf + b->len + RB_BATCH_HDR_SZ, data, size);
+    memset(b->buf + b->len + RB_BATCH_HDR_SZ + size, 0, padded - size);
     b->len = need;
     b->n++;
     if (b->n >= b->max || b->len >= RB_BATCH_MAX_BYTES) {

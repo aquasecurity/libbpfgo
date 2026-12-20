@@ -186,15 +186,17 @@ func (r *BatchRingBuffer) poll(timeout int) {
 		}
 		if r.b.len > 0 {
 			// The C side keeps a block under 64 MiB plus one record, so its
-			// length fits a C int, and pads each entry to 4 bytes, so every
-			// size prefix is aligned.
+			// length fits a C int. Each entry is an 8-byte header and the
+			// record padded to 8 bytes, so the block length is a multiple
+			// of 8, which Go allocates 8-byte aligned: every record starts
+			// 8-byte aligned, as it does in the ring.
 			blk := C.GoBytes(unsafe.Pointer(r.b.buf), C.int(r.b.len))
 			r.b.len = 0
-			for off := 0; off+4 <= len(blk); {
+			for off := 0; off+batchHdrSize <= len(blk); {
 				sz := int(*(*uint32)(unsafe.Pointer(&blk[off]))) // native endian, as C wrote it
-				start := off + 4
+				start := off + batchHdrSize
 				end := start + sz
-				off = start + (sz+3)&^3
+				off = start + (sz+7)&^7
 				select {
 				case r.ch <- blk[start:end:end]:
 				case <-r.stop:
@@ -216,6 +218,9 @@ func (r *BatchRingBuffer) poll(timeout int) {
 		}
 	}
 }
+
+// batchHdrSize is the header before each record in a batch: [u32 size][u32 0].
+const batchHdrSize = C.RB_BATCH_HDR_SZ
 
 // batchMaxRecords bounds one batch, so a ring that producers keep refilling
 // still returns to Go to deliver records and check for Stop.
