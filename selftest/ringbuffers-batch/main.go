@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"runtime"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -27,6 +28,7 @@ type config struct {
 	Count   uint32
 	NoForce uint32
 	Ring2   uint32
+	Wakeup  uint32
 }
 
 var (
@@ -273,6 +275,9 @@ func testLargeBurst() {
 	if lost := rb.Lost(); lost != 0 {
 		common.Error(fmt.Errorf("Lost() = %d, want 0", lost))
 	}
+	if err := rb.Err(); err != nil {
+		common.Error(fmt.Errorf("Err() = %v, want nil", err))
+	}
 
 	rb.Stop()
 	expectClosed(ch)
@@ -303,6 +308,95 @@ func testSharedChannel() {
 	receive(ch, 2, time.Second)
 	owner.Close()
 	expectClosed(ch)
+}
+
+// testWakeupProducers reads with a poll timeout far above the test's waits:
+// a record submitted with flags 0 wakes the reader at once, one submitted
+// with BPF_RB_NO_WAKEUP waits for the timeout.
+func testWakeupProducers() {
+	ch := make(chan []byte, 16)
+	rb := newReader(ch, true)
+	if err := rb.Poll(idleWaitMs); err != nil {
+		common.Error(err)
+	}
+	time.Sleep(5 * pollMs * time.Millisecond) // the reader waits in epoll
+
+	for i := 0; i < 3; i++ {
+		writeConfig(configMap, config{Tgid: uint32(os.Getpid()), Count: 1, Wakeup: 1})
+		getppid(1)
+		receive(ch, 1, idleWaitMs/4*time.Millisecond)
+	}
+
+	// Only the upper bound is fixed, as in testWakeWhenIdle.
+	setConfig(1, true)
+	getppid(1)
+	expectNoRecord(ch, idleWaitMs/4*time.Millisecond)
+	receive(ch, 1, idleWaitMs*time.Millisecond)
+
+	start := time.Now()
+	rb.Stop()
+	if d := time.Since(start); d > idleWaitMs/4*time.Millisecond {
+		common.Error(fmt.Errorf("Stop took %v on a waiting reader", d))
+	}
+	expectClosed(ch)
+	rb.Close()
+}
+
+// testConcurrentShared has two readers, of two rings, send on one channel
+// at once. The sharer stops first and leaves the channel open for the
+// owner, which stops last and closes it.
+func testConcurrentShared() {
+	const rounds, perCall = 20, 50
+	ch := make(chan []byte, 64)
+	owner := newReader(ch, true)
+	sharer, err := module.InitBatchRingBuf("events2", ch, false)
+	if err != nil {
+		common.Error(err)
+	}
+	startPoll(owner)
+	startPoll(sharer)
+
+	var seqs []uint64
+	total := 2 * rounds * perCall
+	got := make(chan struct{})
+	go func() {
+		defer close(got)
+		deadline := time.After(10 * time.Second)
+		for len(seqs) < total {
+			select {
+			case b, ok := <-ch:
+				if !ok {
+					common.Error(fmt.Errorf("channel closed after %d of %d records", len(seqs), total))
+				}
+				seqs = append(seqs, check(b, 0, false))
+			case <-deadline:
+				common.Error(fmt.Errorf("got %d of %d records from two readers", len(seqs), total))
+			}
+		}
+	}()
+	for i := 0; i < rounds; i++ {
+		for ring := uint32(0); ring < 2; ring++ {
+			writeConfig(configMap, config{Tgid: uint32(os.Getpid()), Count: perCall, Ring2: ring})
+			getppid(1)
+		}
+	}
+	<-got
+	checkNoOutputFails()
+	// The BPF seq counter is shared by both rings: every value comes once.
+	sort.Slice(seqs, func(i, j int) bool { return seqs[i] < seqs[j] })
+	for i := 1; i < len(seqs); i++ {
+		if seqs[i] != seqs[i-1]+1 {
+			common.Error(fmt.Errorf("seq %d follows %d: a record is missing or repeated", seqs[i], seqs[i-1]))
+		}
+	}
+
+	sharer.Stop()
+	trigger(2, 1)
+	receive(ch, 2, time.Second) // the owner still delivers
+	sharer.Close()
+	owner.Stop()
+	expectClosed(ch)
+	owner.Close()
 }
 
 // testStopUnread checks that Stop returns while the poll goroutine is
@@ -622,6 +716,8 @@ func main() {
 	testInitErrors()
 	testLargeBurst()
 	testSharedChannel()
+	testWakeupProducers()
+	testConcurrentShared()
 	testStopUnread()
 	testWakeWhenIdle()
 	testBatchCap()

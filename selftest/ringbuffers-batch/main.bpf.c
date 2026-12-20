@@ -28,6 +28,7 @@ struct config {
     __u32 count;    // records per getppid() call
     __u32 no_force; // ignore rb_idle: never force a wakeup
     __u32 ring2;    // submit to events2 instead of events
+    __u32 wakeup;   // submit with flags 0: the kernel's adaptive wakeup
 };
 
 struct {
@@ -99,7 +100,9 @@ int trigger(void *ctx)
         __builtin_memcpy(buf + tail, &ns, sizeof(ns)); // may be unaligned
 
         __u64 flags = BPF_RB_NO_WAKEUP;
-        if (!cfg->no_force && *(volatile __u32 *) &rb_idle)
+        if (cfg->wakeup)
+            flags = 0;
+        else if (!cfg->no_force && *(volatile __u32 *) &rb_idle)
             flags = BPF_RB_FORCE_WAKEUP;
         long ret = cfg->ring2 ? bpf_ringbuf_output(&events2, buf, size, flags)
                               : bpf_ringbuf_output(&events, buf, size, flags);
