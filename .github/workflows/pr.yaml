@@ -132,3 +132,33 @@ jobs:
       - name: Static Selftests
         run: |
           make selftest-static-run
+
+  shared-deps-tests:
+    name: Tests with shared libelf, zlib and libc
+    runs-on: ubuntu-2404-4core
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+      - name: Install Dependencies
+        uses: ./.github/actions/build-dependencies
+        with:
+          go-version: stable
+      - name: Test libbpfgo
+        run: |
+          make libbpfgo-static-test SHARED_DEPS=1
+      - name: Selftests
+        run: |
+          make selftest-static-run SHARED_DEPS=1
+      - name: Check the selftests link libelf and zlib as shared libraries
+        run: |
+          for bin in selftest/*/main-static; do
+            deps=$(ldd "$bin")
+            if ! grep -q 'libelf\.so' <<<"$deps" || ! grep -q 'libz\.so' <<<"$deps"; then
+              echo "$bin does not link libelf and zlib as shared libraries"
+              exit 1
+            fi
+          done
