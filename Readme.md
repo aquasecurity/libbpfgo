@@ -22,7 +22,7 @@ libbpfgo is built around [libbpf](https://github.com/libbpf/libbpf) - the standa
 
 ## Installing
 
-libbpfgo uses CGO to call libbpf, and it supports one libbpf version: the one in its `libbpf` git submodule, named in the release tag (see [Releases](#releases)). Build that libbpf as a static archive and link it into your program. A libbpf shared object from your distribution is not supported, even of the same version.
+libbpfgo uses CGO to call libbpf, and it supports one libbpf version: the one in its `libbpf` git submodule, named in the release tag (see [Releases](#releases)). Build that libbpf as a static archive and link it into your program. A libbpf shared object from your distribution is not supported, even of the same version. libbpfgo enforces the version: it does not compile against the headers of another libbpf major.minor version, and it panics at start when the libbpf it runs with has another one.
 
 Importing libbpfgo is not enough to get started: the Go module does not carry the libbpf submodule, so your build has to provide libbpf's headers and `libbpf.a`. [Tracee](https://github.com/aquasecurity/tracee) vendors libbpf as a git submodule and builds it this way.
 
