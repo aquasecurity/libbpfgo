@@ -23,9 +23,6 @@ CGO_CFLAGS_STATIC = "-I$(abspath $(OUTPUT)) -I$(abspath ../common)"
 CGO_LDFLAGS_STATIC = "$(shell PKG_CONFIG_PATH=$(LIBBPF_OBJDIR) $(PKGCONFIG) --static --libs libbpf)"
 CGO_EXTLDFLAGS_STATIC = '-w -extldflags "-static"'
 
-CGO_CFLAGS_DYN = "-I. -I/usr/include/"
-CGO_LDFLAGS_DYN = "$(shell $(PKGCONFIG) --shared --libs libbpf)"
-
 MAIN = main
 FIRST = first
 SECOND = second
@@ -39,15 +36,11 @@ all: $(MAIN)-static
 
 .PHONY: libbpfgo
 .PHONY: libbpfgo-static
-.PHONY: libbpfgo-dynamic
 
 ## libbpfgo
 
 libbpfgo-static:
 	$(MAKE) -C $(BASEDIR) libbpfgo-static
-
-libbpfgo-dynamic:
-	$(MAKE) -C $(BASEDIR) libbpfgo-dynamic
 
 outputdir:
 	$(MAKE) -C $(BASEDIR) outputdir
@@ -66,7 +59,6 @@ $(MAP).bpf.o: $(MAP).bpf.c
 ## test
 
 .PHONY: $(MAIN)-static
-.PHONY: $(MAIN)-dynamic
 
 $(MAIN)-static: libbpfgo-static | $(FIRST).bpf.o $(SECOND).bpf.o $(MAP).bpf.o
 	CC=$(CLANG) \
@@ -77,25 +69,15 @@ $(MAIN)-static: libbpfgo-static | $(FIRST).bpf.o $(SECOND).bpf.o $(MAP).bpf.o
 		-tags netgo -ldflags $(CGO_EXTLDFLAGS_STATIC) \
 		-o $(MAIN)-static ./$(MAIN).go
 
-$(MAIN)-dynamic: libbpfgo-dynamic | $(FIRST).bpf.o $(SECOND).bpf.o $(MAP).bpf.o
-	CC=$(CLANG) \
-		CGO_CFLAGS=$(CGO_CFLAGS_DYN) \
-		CGO_LDFLAGS=$(CGO_LDFLAGS_DYN) \
-		$(GO) build -o ./$(MAIN)-dynamic ./$(MAIN).go
-
 ## run
 
 .PHONY: run
 .PHONY: run-static
-.PHONY: run-dynamic
 
 run: run-static
 
 run-static: $(MAIN)-static
 	sudo ./run.sh $(MAIN)-static
 
-run-dynamic: $(MAIN)-dynamic
-	sudo ./run.sh $(MAIN)-dynamic
-
 clean:
-	rm -f *.o *-static *-dynamic
+	rm -f *.o *-static

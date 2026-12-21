@@ -22,10 +22,9 @@ libbpfgo is built around [libbpf](https://github.com/libbpf/libbpf) - the standa
 
 ## Installing
 
-libbpfgo uses CGO to interop with libbpf and will expect to be linked with libbpf at run or link time. Simply importing libbpfgo is not enough to get started, and you will need to fulfill the required dependency in one of the following ways:
+libbpfgo uses CGO to call libbpf, and it supports one libbpf version: the one in its `libbpf` git submodule, named in the release tag (see [Releases](#releases)). Build that libbpf as a static archive and link it into your program. A libbpf shared object from your distribution is not supported, even of the same version.
 
-1. Install libbpf as a shared object in the system. Libbpf may already be packaged for your distribution and, if not, you can build and install from source. More info [here](https://github.com/libbpf/libbpf).
-1. Embed libbpf into your Go project as a vendored dependency. This means that the libbpf code is statically linked into the resulting binary, and there are no runtime dependencies.  [Tracee](https://github.com/aquasecurity/tracee) takes this approach.
+Importing libbpfgo is not enough to get started: the Go module does not carry the libbpf submodule, so your build has to provide libbpf's headers and `libbpf.a`. [Tracee](https://github.com/aquasecurity/tracee) vendors libbpf as a git submodule and builds it this way.
 
 ## Building
 
@@ -33,19 +32,10 @@ Currently you will find the following GNU Makefile rules:
 
 | Makefile Rule            | Description                       |
 |--------------------------|-----------------------------------|
-| all                      | builds libbpfgo (dynamic)         |
+| all                      | builds libbpfgo                   |
 | clean                    | cleans entire tree                |
 | selftest                 | builds all selftests (static)     |
 | selftest-run             | runs all selftests (static)       |
-
-* libbpf dynamically linked (libbpf from OS)
-
-| Makefile Rule            | Description                       |
-|--------------------------|-----------------------------------|
-| libbpfgo-dynamic         | builds dynamic libbpfgo (libbpf)  |
-| libbpfgo-dynamic-test    | 'go test' with dynamic libbpfgo   |
-| selftest-dynamic         | build tests with dynamic libbpfgo |
-| selftest-dynamic-run     | run tests using dynamic libbpfgo  |
 
 * statically compiled (libbpf submodule)
 
@@ -61,12 +51,11 @@ Currently you will find the following GNU Makefile rules:
 ```
 $ make libbpfgo-static => libbpfgo statically linked with libbpf
 $ make -C selftest/perfbuffers => single selftest build (static libbpf)
-$ make -C selftest/perfbuffers run-dynamic => single selftest run (dynamic libbpf)
+$ make -C selftest/perfbuffers run => single selftest run (static libbpf)
 $ make selftest-static-run => will build & run all static selftests
 ```
 
-> Note 01: dynamic builds need your OS to have a *recent enough* libbpf package (and its headers) installed. Sometimes, recent features might require the use of backported OS packages in order for your OS to contain latest *libbpf* features (sometimes required by libbpfgo).
-> Note 02: static builds need `git submodule init` first. Make sure to sync the *libbpf* git submodule before trying to statically compile or test the *libbpfgo* repository.
+> Note: builds need `git submodule init` first. Make sure to sync the *libbpf* git submodule before trying to statically compile or test the *libbpfgo* repository.
 
 ## Concepts
 
@@ -107,9 +96,7 @@ libbpfgo does not yet have a regular schedule for cutting releases. There has no
 - __Major releases__ are cut when backwards compatibility is broken or major milestones are completed, such as reaching parity with libbpf's API.
 - __Minor releases__ are cut to incorporate new support for libbpf APIs.
 - __Patch releases__ are cut to incorporate important individual or groupings of bug fixes.
-- __libbpf support numbering__ indicates the _minimum_ required libbpf version that must be linked in order to ensure libbpfgo compatibility. For example, `v0.2.1-libbpf-0.4.0` means that version 0.2.1 of libbpfgo requires v0.4.0 or newer of libbpf.
-
-*Note*: some distributions might have local changes to their libbpf package and their version might include backports and/or fixes differently than upstream versions. In those cases we recommend that libbpfgo is used statically compiled.
+- __libbpf support numbering__ names the libbpf version a release is built and tested with: the one in its `libbpf` submodule. It is the only libbpf version that release supports, neither older nor newer ones. For example, `v0.11.0-libbpf-1.7.0` is built with libbpf v1.7.0, and `v0.11.0-libbpf-1.8-dev-2bbc483` with the libbpf development snapshot 2bbc483 that came before v1.8.0.
 
 ## Contributing
 
