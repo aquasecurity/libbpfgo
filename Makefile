@@ -41,8 +41,16 @@ LDFLAGS =
 # golang
 
 CGO_CFLAGS_STATIC = "-I$(abspath $(OUTPUT)) -I$(LIBBPF_INCLUDE_UAPI)"
+# libbpf is always the static archive built from the submodule. The
+# binaries are fully static, unless SHARED_DEPS=1: then they link libelf,
+# zlib and libc as shared libraries.
+ifeq ($(SHARED_DEPS),1)
+CGO_LDFLAGS_STATIC = "$(LIBBPF_OBJDIR)/libbpf.a $(shell $(PKGCONFIG) --libs libelf zlib)"
+CGO_EXTLDFLAGS_STATIC = '-w'
+else
 CGO_LDFLAGS_STATIC = "$(shell PKG_CONFIG_PATH=$(LIBBPF_OBJDIR) $(PKGCONFIG) --static --libs libbpf)"
 CGO_EXTLDFLAGS_STATIC = '-w -extldflags "-static"'
+endif
 GO_LINT_ENV = CC=$(CLANG) CGO_CFLAGS=$(CGO_CFLAGS_STATIC) CGO_LDFLAGS=$(CGO_LDFLAGS_STATIC)
 
 all: libbpfgo-static

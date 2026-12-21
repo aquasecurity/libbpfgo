@@ -20,8 +20,16 @@ CFLAGS = -g -O2 -Wall -fpie -I$(abspath ../common)
 LDFLAGS =
 
 CGO_CFLAGS_STATIC = "-I$(abspath $(OUTPUT)) -I$(abspath ../common)"
+# libbpf is always the static archive built from the submodule. The
+# binaries are fully static, unless SHARED_DEPS=1: then they link libelf,
+# zlib and libc as shared libraries.
+ifeq ($(SHARED_DEPS),1)
+CGO_LDFLAGS_STATIC = "$(LIBBPF_OBJDIR)/libbpf.a $(shell $(PKGCONFIG) --libs libelf zlib)"
+CGO_EXTLDFLAGS_STATIC = '-w'
+else
 CGO_LDFLAGS_STATIC = "$(shell PKG_CONFIG_PATH=$(LIBBPF_OBJDIR) $(PKGCONFIG) --static --libs libbpf)"
 CGO_EXTLDFLAGS_STATIC = '-w -extldflags "-static"'
+endif
 SCX_FLAGS=-mcpu=v3 -mlittle-endian \
 -I ../../libbpf/src/usr/include -I ../../libbpf/include/uapi \
 -I ../common/scx/scheds/include/scx -I ../common/scx/scheds/include/bpf-compat

@@ -24,7 +24,7 @@ libbpfgo is built around [libbpf](https://github.com/libbpf/libbpf) - the standa
 
 libbpfgo uses CGO to call libbpf, and it supports one libbpf version: the one in its `libbpf` git submodule, named in the release tag (see [Releases](#releases)). Build that libbpf as a static archive and link it into your program. A libbpf shared object from your distribution is not supported, even of the same version. libbpfgo enforces the version: it does not compile against the headers of another libbpf major.minor version, and it panics at start when the libbpf it runs with has another one.
 
-Importing libbpfgo is not enough to get started: the Go module does not carry the libbpf submodule, so your build has to provide libbpf's headers and `libbpf.a`. [Tracee](https://github.com/aquasecurity/tracee) vendors libbpf as a git submodule and builds it this way.
+Importing libbpfgo is not enough to get started: the Go module does not carry the libbpf submodule, so your build has to provide libbpf's headers and `libbpf.a`. [Tracee](https://github.com/aquasecurity/tracee) vendors libbpf as a git submodule and builds it this way. libbpf needs libelf and zlib, which you can link statically or as shared libraries.
 
 ## Building
 
@@ -46,6 +46,8 @@ Currently you will find the following GNU Makefile rules:
 | selftest-static          | build tests with static libbpfgo  |
 | selftest-static-run      | run tests using static libbpfgo   |
 
+These targets build fully static binaries. With `SHARED_DEPS=1` they link libelf, zlib and libc as shared libraries, and libbpf stays static.
+
 * examples
 
 ```
@@ -53,6 +55,7 @@ $ make libbpfgo-static => libbpfgo statically linked with libbpf
 $ make -C selftest/perfbuffers => single selftest build (static libbpf)
 $ make -C selftest/perfbuffers run => single selftest run (static libbpf)
 $ make selftest-static-run => will build & run all static selftests
+$ make selftest-static-run SHARED_DEPS=1 => same, with shared libelf, zlib and libc
 ```
 
 > Note: builds need `git submodule init` first. Make sure to sync the *libbpf* git submodule before trying to statically compile or test the *libbpfgo* repository.
