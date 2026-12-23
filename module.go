@@ -418,13 +418,14 @@ func (m *Module) AddRingBuf(ringBuf *RingBuffer, mapName string, eventsChan chan
 	if slot == -1 {
 		return false, errors.New("max ring buffers reached")
 	}
-	ringBuf.slots = append(ringBuf.slots, uint(slot))
 
 	ret, errno := C.cgo_add_ring_buf(ringBuf.rb, C.int(bpfMap.FileDescriptor()), C.uintptr_t(slot))
 	if ret != 0 {
 		eventChannels.remove(uint(slot))
 		return false, fmt.Errorf("failed to add ring buffer: %w", errno)
 	}
+	ringBuf.slots = append(ringBuf.slots, uint(slot))
+
 	return true, nil
 }
 
