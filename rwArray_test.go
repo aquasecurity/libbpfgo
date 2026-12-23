@@ -71,7 +71,10 @@ func TestRWArrayRead(t *testing.T) {
 	}
 
 	for i := 0; i < 1000; i++ {
-		v := a.get(uint(i)).(*int)
+		v, ok := a.get(uint(i)).(*int)
+		if !ok {
+			t.Fatalf("Get returned wrong type; expected=*int, got=%T", a.get(uint(i)))
+		}
 		if *v != i {
 			t.Errorf("Get returned wrong valuue; expected=%v, got=%v", i, *v)
 		}
