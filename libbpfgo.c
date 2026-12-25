@@ -276,6 +276,35 @@ void cgo_bpf_test_run_opts_free(struct bpf_test_run_opts *opts)
     free(opts);
 }
 
+// cgo cannot set the register bit fields of struct bpf_insn, so the
+// instructions come in struct cgo_bpf_insn and are packed here.
+int cgo_bpf_program__set_insns(struct bpf_program *prog,
+                               const struct cgo_bpf_insn *insns,
+                               size_t insn_cnt)
+{
+    struct bpf_insn *packed;
+    size_t i;
+    int ret;
+
+    packed = calloc(insn_cnt, sizeof(*packed));
+    if (!packed)
+        return -ENOMEM;
+
+    for (i = 0; i < insn_cnt; i++) {
+        packed[i].code = insns[i].code;
+        packed[i].dst_reg = insns[i].dst_reg;
+        packed[i].src_reg = insns[i].src_reg;
+        packed[i].off = insns[i].off;
+        packed[i].imm = insns[i].imm;
+    }
+
+    // libbpf copies the instructions
+    ret = bpf_program__set_insns(prog, packed, insn_cnt);
+    free(packed);
+
+    return ret;
+}
+
 struct bpf_object_open_opts *cgo_bpf_object_open_opts_new(const char *btf_file_path,
                                                           const char *kconfig_path,
                                                           const char *bpf_obj_name,
