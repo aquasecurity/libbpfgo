@@ -75,6 +75,18 @@ struct bpf_test_run_opts *cgo_bpf_test_run_opts_new(const void *data_in,
                                                     __u32 batch_size);
 void cgo_bpf_test_run_opts_free(struct bpf_test_run_opts *opts);
 
+struct cgo_bpf_insn {
+    __u8 code;
+    __u8 dst_reg;
+    __u8 src_reg;
+    __s16 off;
+    __s32 imm;
+};
+
+int cgo_bpf_program__set_insns(struct bpf_program *prog,
+                               const struct cgo_bpf_insn *insns,
+                               size_t insn_cnt);
+
 struct bpf_object_open_opts *cgo_bpf_object_open_opts_new(const char *btf_file_path,
                                                           const char *kconfig_path,
                                                           const char *bpf_obj_name,
