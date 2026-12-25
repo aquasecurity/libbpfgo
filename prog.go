@@ -116,6 +116,62 @@ func (p *BPFProg) Autoload() bool {
 	return bool(C.bpf_program__autoload(p.prog))
 }
 
+// BPFInsn is one eBPF instruction, with the fields of the kernel's struct
+// bpf_insn. DstReg and SrcReg take 4 bits each.
+type BPFInsn struct {
+	Code   uint8
+	DstReg uint8
+	SrcReg uint8
+	Off    int16
+	Imm    int32
+}
+
+// InsnCnt returns the number of instructions of the program. Before
+// BPFPrepareObject they are the instructions of the object file, and after it
+// the final ones of a program that loads, with its subprograms appended.
+// libbpf keeps them until the module is closed.
+func (p *BPFProg) InsnCnt() int {
+	return int(C.bpf_program__insn_cnt(p.prog))
+}
+
+// SetInsns replaces the instructions of the program. libbpf copies insns.
+//
+// Call it between BPFPrepareObject and BPFLoadObject. Preparing applies the
+// relocations of the object file by instruction index, and it does so even in
+// programs that do not load, where they take a subprogram's address: replacing
+// the instructions before it can make libbpf write past the new ones. Once the
+// module is loaded, libbpf refuses the call with EBUSY.
+//
+// Replacing the instructions of a program that does not load (autoload off)
+// with a short program frees the ones libbpf would otherwise keep until the
+// module is closed.
+func (p *BPFProg) SetInsns(insns []BPFInsn) error {
+	if len(insns) == 0 {
+		return fmt.Errorf("failed to set bpf program instructions: none given: %w", syscall.EINVAL)
+	}
+
+	insnsC := make([]C.struct_cgo_bpf_insn, len(insns))
+	for i, insn := range insns {
+		if insn.DstReg > 0xf || insn.SrcReg > 0xf {
+			return fmt.Errorf("failed to set bpf program instructions: register out of range in instruction %d: %w", i, syscall.EINVAL)
+		}
+		insnsC[i] = C.struct_cgo_bpf_insn{
+			code:    C.__u8(insn.Code),
+			dst_reg: C.__u8(insn.DstReg),
+			src_reg: C.__u8(insn.SrcReg),
+			off:     C.__s16(insn.Off),
+			imm:     C.__s32(insn.Imm),
+		}
+	}
+
+	retC := C.cgo_bpf_program__set_insns(p.prog, &insnsC[0], C.size_t(len(insnsC)))
+	if retC < 0 {
+		return fmt.Errorf("failed to set bpf program instructions: %w", syscall.Errno(-retC))
+	}
+
+	return nil
+}
+
 func (p *BPFProg) SetAutoattach(autoload bool) {
 	C.bpf_program__set_autoattach(p.prog, C.bool(autoload))
 }
