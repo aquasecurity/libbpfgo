@@ -396,6 +396,38 @@ func (m *BPFMapLow) GetNextKey(key unsafe.Pointer, nextKey unsafe.Pointer) error
 
 // GetValueBatch gets the values with the given keys from the map.
 // It returns the values and the number of read elements.
+//
+// On a hash, LRU hash, per-CPU hash, LRU per-CPU hash or hash-of-maps map, the
+// kernel copies whole hash buckets, and a bucket can hold several elements. A
+// call stops before the first bucket that does not fit in what is left of
+// count, and returns what it copied. When the first non-empty bucket the call
+// reaches holds more than count elements, the kernel returns ENOSPC:
+// GetValueBatch returns an error that wraps syscall.ENOSPC, nothing is read,
+// and nextKey holds the position of that bucket. Retry with a larger count and
+// nextKey as startKey.
+//
+// The kernel spreads keys over the buckets with a hash seed it picks at random
+// for each map, unless the map has BPF_F_ZERO_SEED. So ENOSPC can come and go
+// between runs with the same keys and the same count. For example, a hash map
+// with 4 entries has 4 buckets, and in about 1 of 64 such maps all 4 keys land
+// in the same bucket, so reading them with a count of 3 fails.
+//
+// The kernel (v7.3) and libbpf (v1.8.0) code behind this:
+//   - ENOSPC when the first bucket does not fit:
+//     https://github.com/torvalds/linux/blob/v7.3/kernel/bpf/hashtab.c#L1899-L1909
+//   - the position written to nextKey and the count:
+//     https://github.com/torvalds/linux/blob/v7.3/kernel/bpf/hashtab.c#L2036-L2044
+//   - the number of buckets and the hash seed:
+//     https://github.com/torvalds/linux/blob/v7.3/kernel/bpf/hashtab.c#L602
+//     https://github.com/torvalds/linux/blob/v7.3/kernel/bpf/hashtab.c#L626-L629
+//   - the batch functions of the hash, per-CPU hash, LRU hash and LRU per-CPU
+//     hash maps, and hash-of-maps using the hash map's:
+//     https://github.com/torvalds/linux/blob/v7.3/kernel/bpf/hashtab.c#L2052-L2119
+//     https://github.com/torvalds/linux/blob/v7.3/kernel/bpf/hashtab.c#L2781
+//   - ENOSPC in the BPF_MAP_LOOKUP_BATCH documentation:
+//     https://github.com/torvalds/linux/blob/v7.3/include/uapi/linux/bpf.h#L685-L687
+//   - libbpf returns the kernel's errno and count unchanged:
+//     https://github.com/libbpf/libbpf/blob/v1.8.0/src/bpf.c#L581-L607
 func (m *BPFMapLow) GetValueBatch(keys, startKey, nextKey unsafe.Pointer, count uint32) ([][]byte, uint32, error) {
 	valueSize, err := CalcMapValueSize(m.ValueSize(), m.Type())
 	if err != nil {
@@ -443,6 +475,12 @@ func (m *BPFMapLow) GetValueBatch(keys, startKey, nextKey unsafe.Pointer, count 
 // GetValueAndDeleteBatch gets the values with the given keys from the map and
 // deletes them.
 // It returns the values and the number of deleted elements.
+//
+// On hash maps it fails with ENOSPC in the same cases as GetValueBatch, which
+// explains them and how to retry. On ENOSPC nothing is deleted either: the
+// kernel deletes elements only from the buckets it copies, and it checks for
+// ENOSPC before it copies any:
+// https://github.com/torvalds/linux/blob/v7.3/kernel/bpf/hashtab.c#L1928-L1984
 func (m *BPFMapLow) GetValueAndDeleteBatch(keys, startKey, nextKey unsafe.Pointer, count uint32) ([][]byte, uint32, error) {
 	valueSize, err := CalcMapValueSize(m.ValueSize(), m.Type())
 	if err != nil {
