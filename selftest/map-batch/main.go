@@ -151,13 +151,14 @@ func main() {
 
 	// Test batch lookup with count greater than available elements.
 	log.Print("[TEST] GetValueBatch: Testing with count greater than available elements")
-	batchKeys := make([]uint32, 3)
-	greaterCount := len(batchKeys) + 10
+	greaterCount := len(keys) + 10
+	// The kernel writes a key for each element it reads, up to count.
+	greaterKeys := make([]uint32, greaterCount)
 	startKeyPtr = unsafe.Pointer(nil)
 	nextKey = uint64(0)
 
 	_, _, err = testerMap.GetValueBatch(
-		unsafe.Pointer(&batchKeys[0]),
+		unsafe.Pointer(&greaterKeys[0]),
 		startKeyPtr,
 		unsafe.Pointer(&nextKey),
 		uint32(greaterCount),
