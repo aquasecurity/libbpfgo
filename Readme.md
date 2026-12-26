@@ -45,6 +45,7 @@ Currently you will find the following GNU Makefile rules:
 | libbpfgo-static-test     | 'go test' with static libbpfgo    |
 | selftest-static          | build tests with static libbpfgo  |
 | selftest-static-run      | run tests using static libbpfgo   |
+| selftest-libbpf-guard    | checks that the distribution's libbpf is refused |
 
 These targets build fully static binaries. With `SHARED_DEPS=1` they link libelf, zlib and libc as shared libraries, and libbpf stays static.
 

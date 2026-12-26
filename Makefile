@@ -125,7 +125,7 @@ endif
 
 # current Go version (major.minor format)
 GO_VERSION := $(shell $(GO) version | sed -n 's/.*go\([0-9]*\.[0-9]*\).*/\1/p')
-SELFTESTS = $(shell find $(SELFTEST) -mindepth 1 -maxdepth 1 -type d ! -name 'common' ! -name 'build')
+SELFTESTS = $(shell find $(SELFTEST) -mindepth 1 -maxdepth 1 -type d ! -name 'common' ! -name 'build' ! -name 'libbpf-guard')
 
 define FOREACH
 	SELFTESTERR=0; \
@@ -165,6 +165,15 @@ selftest-static-run:
 
 selftest-clean:
 	$(call FOREACH, clean)
+
+# libbpf-guard checks that libbpfgo refuses another libbpf. It needs the
+# distribution's libbpf headers and libbpf.so (libbpf-dev on Ubuntu), in a
+# version other than the submodule's, so the selftest targets skip it.
+
+.PHONY: selftest-libbpf-guard
+
+selftest-libbpf-guard: libbpf-uapi $(LIBBPF_OBJ)
+	CC=$(CLANG) GO=$(GO) $(SELFTEST)/libbpf-guard/run.sh $(abspath $(OUTPUT)) $(LIBBPF_INCLUDE_UAPI)
 
 # go module maintenance
 
