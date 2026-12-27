@@ -21,13 +21,14 @@ import (
 //
 
 type Module struct {
-	obj          *C.struct_bpf_object
-	links        []*BPFLink
-	perfBufs     []*PerfBuffer
-	ringBufs     []*RingBuffer
-	userRingBufs []*UserRingBuffer
-	elf          *elf.File
-	loaded       bool
+	obj           *C.struct_bpf_object
+	links         []*BPFLink
+	perfBufs      []*PerfBuffer
+	ringBufs      []*RingBuffer
+	batchRingBufs []*BatchRingBuffer
+	userRingBufs  []*UserRingBuffer
+	elf           *elf.File
+	loaded        bool
 }
 
 //
@@ -185,10 +186,18 @@ func bumpMemlockRlimit() error {
 //
 
 func (m *Module) Close() {
+	// Halt every batch reader before any reader closes a channel: one
+	// sharing that channel could still be sending on it.
+	for _, rb := range m.batchRingBufs {
+		rb.halt()
+	}
 	for _, pb := range m.perfBufs {
 		pb.Close()
 	}
 	for _, rb := range m.ringBufs {
+		rb.Close()
+	}
+	for _, rb := range m.batchRingBufs {
 		rb.Close()
 	}
 	for _, rb := range m.userRingBufs {
