@@ -30,12 +30,16 @@ type BatchRingBuffer struct {
 	lost        uint64 // atomic; first for 64-bit alignment on 32-bit platforms
 	rb          *C.struct_ring_buffer
 	b           *C.struct_rb_batch
+	module      *Module
 	ch          chan []byte
 	closeOnStop bool
 	chClosed    bool // closed by Stop; the reader cannot poll again
 	polled      bool // polling started since the last Stop
 	stop        chan struct{}
 	wg          sync.WaitGroup
+	idle        *uint32 // in idleMem; see WakeWhenIdle
+	idleMem     []byte  // the flag map's value, mapped by WakeWhenIdle
+	idleTimeout int
 	pollErrno   int32 // atomic; errno of the last poll, 0 if it succeeded
 }
 
@@ -63,9 +67,76 @@ func (m *Module) InitBatchRingBuf(mapName string, ch chan []byte, closeOnStop bo
 		C.free(unsafe.Pointer(b))
 		return nil, fmt.Errorf("failed to initialize ring buffer: %w", errno)
 	}
-	r := &BatchRingBuffer{rb: rbC, b: b, ch: ch, closeOnStop: closeOnStop}
+	r := &BatchRingBuffer{rb: rbC, b: b, module: m, ch: ch, closeOnStop: closeOnStop}
 	m.batchRingBufs = append(m.batchRingBufs, r)
 	return r, nil
+}
+
+// WakeWhenIdle stops the reader from polling an empty ring every timeout.
+// When a poll finds no record, the reader sets a u32 flag in a global
+// data map of its own module (at offset bytes into its value) to 1 and
+// waits for up to idleTimeoutMs instead. The map must be writable: .data
+// or .bss, not .rodata; a reused or pinned map works too. The BPF producers
+// must read that flag and submit with BPF_RB_FORCE_WAKEUP while it is 1, so
+// each record wakes the reader.
+// Once two wakeups come less than a timeout apart, or one finds more records
+// than a batch takes, the reader clears the flag and returns to timed polls.
+// Stop clears it too, and so does Poll, as a reader that crashed leaves it
+// set in a pinned map. After setting the flag the reader looks at the ring
+// once more before it waits, so only a record whose producer read the flag
+// before it was set and submits after that look waits, at most idleTimeoutMs,
+// which must be positive. Each reader needs a flag of its own, such as another
+// word of the same map: readers that share one clear it for each other, and
+// records then wait for the idle timeout. Call it before Poll.
+func (r *BatchRingBuffer) WakeWhenIdle(flagMap *BPFMap, offset int, idleTimeoutMs int) error {
+	if r.rb == nil {
+		// after Module.Close, flagMap is freed too
+		return errors.New("WakeWhenIdle on a closed reader")
+	}
+	if idleTimeoutMs <= 0 || idleTimeoutMs > math.MaxInt32 {
+		return fmt.Errorf("idle timeout %d ms is not a positive C int", idleTimeoutMs)
+	}
+	if r.stop != nil {
+		return errors.New("WakeWhenIdle must be called before Poll")
+	}
+	if flagMap.module != r.module {
+		// That module may be closed already and its map freed, so do not
+		// touch flagMap here, not even for its name.
+		return errors.New("flag map is not in the reader's module")
+	}
+	// An array of the user's own may be mmapable too, but a flag there would
+	// overwrite its data. Only an array maps its values: a ring buffer, whose
+	// fd a global data map can reuse, would map its consumer position.
+	if !bool(C.bpf_map__is_internal(flagMap.bpfMap)) || flagMap.Type() != MapTypeArray {
+		return fmt.Errorf("map %s is not a global data map", flagMap.Name())
+	}
+	size := flagMap.ValueSize()
+	if offset < 0 || offset%4 != 0 || offset > size-4 {
+		return fmt.Errorf("offset %d is not an aligned u32 inside map %s", offset, flagMap.Name())
+	}
+	// Map the kernel's map through its fd. libbpf's own mapping
+	// (bpf_map__initial_value) will not do: for a reused or pinned map it
+	// stays a private copy that the BPF programs never see. The kernel
+	// refuses a map that is not mmapable or is read-only (.rodata).
+	mem, err := syscall.Mmap(flagMap.FileDescriptor(), 0, size, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+	if err != nil {
+		return fmt.Errorf("failed to map %s, which must be loaded, writable global data: %w", flagMap.Name(), err)
+	}
+	r.unmapIdle() // of an earlier call
+	r.idleMem = mem
+	r.idle = (*uint32)(unsafe.Pointer(&mem[offset]))
+	r.idleTimeout = idleTimeoutMs
+	return nil
+}
+
+// unmapIdle releases the flag mapping. The reader must not be polling.
+func (r *BatchRingBuffer) unmapIdle() {
+	if r.idleMem == nil {
+		return
+	}
+	r.idle = nil
+	_ = syscall.Munmap(r.idleMem) // fails only for a slice Mmap did not return
+	r.idleMem = nil
 }
 
 // Lost returns the number of records dropped because the reader could not
@@ -108,6 +179,11 @@ func (r *BatchRingBuffer) Poll(timeout int) error {
 	}
 	C.cgo_ring_buf_batch_clear_wake(r.b) // left by an earlier Stop
 	atomic.StoreInt32(&r.pollErrno, 0)
+	if r.idle != nil {
+		// A reader that crashed may have left a pinned flag set. The reader
+		// starts with timed polls, and on a busy ring it would never clear it.
+		atomic.StoreUint32(r.idle, 0)
+	}
 	r.stop = make(chan struct{})
 	r.polled = true
 	r.wg.Add(1)
@@ -119,11 +195,21 @@ func (r *BatchRingBuffer) Poll(timeout int) error {
 }
 
 func (r *BatchRingBuffer) poll(timeout int) {
+	sleeping := false
+	recheck := false // the idle flag was just set: look again before waiting
+	var lastWake time.Time
 	period := time.Duration(timeout) * time.Millisecond
 	for {
 		wait := timeout
-		if r.b.more != 0 {
+		switch {
+		case r.b.more != 0:
 			wait = 0 // the last batch stopped at a limit: records remain
+		case recheck:
+			wait = 0
+		case sleeping:
+			wait = r.idleTimeout
+		default:
+			// timed polls
 		}
 		// An error ends this poll but not reading. With ENOMEM growing the
 		// batch, the record that failed is lost (counted by Lost) and those
@@ -139,6 +225,50 @@ func (r *BatchRingBuffer) poll(timeout int) {
 		if lost := uint64(r.b.lost); lost != 0 {
 			r.b.lost = 0
 			atomic.AddUint64(&r.lost, lost)
+		}
+		if r.idle != nil {
+			next := sleeping
+			switch {
+			case ret < 0:
+				next = false
+			case !sleeping:
+				// a poll that finds nothing means the ring went quiet
+				next = ret == 0
+			case recheck:
+				// What this poll found came without a wakeup, before the
+				// producers saw the flag: it says nothing about wakeups.
+			case r.b.more != 0:
+				// A full batch: polling is cheaper than a wakeup for each of
+				// its records, however long the batch took to deliver.
+				next = false
+			case wait == 0:
+				// The rest of what a full recheck left: nothing woke the
+				// reader for it either.
+			case ret > 0:
+				// Woken by records: keep sleeping while wakeups come further
+				// apart than a poll period, since one wakeup per record is
+				// then cheaper than polling; closer ones mean polling is.
+				// The first wakeup after falling asleep has no interval.
+				now := time.Now()
+				next = lastWake.IsZero() || now.Sub(lastWake) >= period
+				lastWake = now
+			default:
+				// the wait ended without a record: keep sleeping
+			}
+			recheck = next && !sleeping
+			if next != sleeping {
+				sleeping = next
+				lastWake = time.Time{}
+				v := uint32(0)
+				if sleeping {
+					v = 1
+				}
+				// Records submitted without a wakeup between the empty poll
+				// and this store are found by the recheck. One whose producer
+				// read the flag as 0 but submits after the recheck waits for
+				// the idle timeout (see WakeWhenIdle).
+				atomic.StoreUint32(r.idle, v)
+			}
 		}
 		if r.b.len > 0 {
 			// The C side keeps a block under 64 MiB plus one record, so its
@@ -192,6 +322,10 @@ func (r *BatchRingBuffer) halt() {
 	C.cgo_ring_buf_batch_wake(r.b)
 	r.wg.Wait()
 	r.stop = nil
+	if r.idle != nil {
+		// no reader left to wake: producers go back to plain submits
+		atomic.StoreUint32(r.idle, 0)
+	}
 }
 
 // Stop ends reading, and closes the channel if the reader owns it. Records
@@ -217,6 +351,7 @@ func (r *BatchRingBuffer) Close() {
 		close(r.ch)
 		r.chClosed = true
 	}
+	r.unmapIdle()
 	C.cgo_free_ring_buf_batch(r.rb, r.b)
 	r.rb = nil
 	r.b = nil
