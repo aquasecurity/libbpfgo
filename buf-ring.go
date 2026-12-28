@@ -53,7 +53,10 @@ func (rb *RingBuffer) Stop() {
 	// result in a deadlock: the channel will fill up and the poll
 	// goroutine will block in the callback.
 	for _, slot := range rb.slots {
-		eventChan := eventChannels.get(slot).(chan []byte)
+		eventChan, ok := eventChannels.get(slot).(chan []byte)
+		if !ok {
+			continue
+		}
 		go func() {
 			// revive:disable:empty-block
 			for range eventChan {
@@ -68,7 +71,10 @@ func (rb *RingBuffer) Stop() {
 	// Close the channel -- this is useful for the consumer but
 	// also to terminate the drain goroutine above.
 	for _, slot := range rb.slots {
-		eventChan := eventChannels.get(slot).(chan []byte)
+		eventChan, ok := eventChannels.get(slot).(chan []byte)
+		if !ok {
+			continue
+		}
 		close(eventChan)
 	}
 
