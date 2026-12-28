@@ -202,6 +202,23 @@ func (m *Module) Close() {
 	C.bpf_object__close(m.obj)
 }
 
+// BPFPrepareObject runs the part of BPFLoadObject that comes before loading
+// the programs: libbpf relocates the programs that load, appends the
+// subprograms they call and creates the maps. BPFLoadObject then loads the
+// programs. In between, InsnCnt returns the final instruction count of a
+// program and SetInsns can replace its instructions.
+//
+// Set everything libbpf reads while preparing, such as map sizes and which
+// programs load, before calling it. If it fails, the module cannot be loaded.
+func (m *Module) BPFPrepareObject() error {
+	retC := C.bpf_object__prepare(m.obj)
+	if retC < 0 {
+		return fmt.Errorf("failed to prepare BPF object: %w", syscall.Errno(-retC))
+	}
+
+	return nil
+}
+
 func (m *Module) BPFLoadObject() error {
 	retC := C.bpf_object__load(m.obj)
 	if retC < 0 {
