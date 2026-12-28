@@ -1,9 +1,9 @@
 package libbpfgo
 
+import "C"
+
 import (
 	"unsafe"
-
-	"C"
 )
 
 // revive:disable
