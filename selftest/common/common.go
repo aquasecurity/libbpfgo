@@ -153,7 +153,14 @@ func SymbolToOffset(path, symbol string) (uint64, error) {
 				return 0, errors.New("could not find symbol in executable sections of binary")
 			}
 
-			return syms[j].Value - executableSection.Addr + executableSection.Offset, nil
+			offset := syms[j].Value - executableSection.Addr + executableSection.Offset
+			if f.Machine == elf.EM_PPC64 {
+				// A call from the same binary skips the function's first
+				// instructions (its global entry) and starts at its local
+				// entry, which calls from elsewhere reach too: probe that.
+				offset += 1 << (syms[j].Other >> 5 & 7) >> 2 << 2
+			}
+			return offset, nil
 		}
 	}
 
