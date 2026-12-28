@@ -585,6 +585,8 @@ func (m *BPFMap) GetNextKey(key unsafe.Pointer, nextKey unsafe.Pointer) error {
 // In this case, no error will be returned. For checking if the returned values
 // are partial, you can compare the number of elements returned with the passed
 // count. See the comment in `BPFMapLow.GetValueBatch` for more context.
+//
+// On hash maps it can fail with ENOSPC: see BPFMapLow.GetValueBatch.
 func (m *BPFMap) GetValueBatch(keys, startKey, nextKey unsafe.Pointer, count uint32) ([][]byte, uint32, error) {
 	return m.bpfMapLow.GetValueBatch(keys, startKey, nextKey, count)
 }
@@ -612,6 +614,9 @@ func (m *BPFMap) GetValueBatch(keys, startKey, nextKey unsafe.Pointer, count uin
 // In this case, no error will be returned. For checking if the returned values
 // are partial, you can compare the number of elements returned with the passed
 // count. See the comment in `BPFMapLow.GetValueBatch` for more context.
+//
+// On hash maps it can fail with ENOSPC, and then deletes nothing: see
+// BPFMapLow.GetValueBatch.
 func (m *BPFMap) GetValueAndDeleteBatch(keys, startKey, nextKey unsafe.Pointer, count uint32) ([][]byte, uint32, error) {
 	return m.bpfMapLow.GetValueAndDeleteBatch(keys, startKey, nextKey, count)
 }

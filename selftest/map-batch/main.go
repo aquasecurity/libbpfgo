@@ -84,43 +84,32 @@ func main() {
 
 	// Test batch lookup in steps.
 	log.Print("[TEST] GetValueBatch: Testing iterative batch lookup")
-	batchKeys := make([]uint32, 3)
-	startKeyPtr := unsafe.Pointer(nil)
-	nextKey := uint64(0)
-	stepSize := len(batchKeys)
-	for i := 0; i < 2; i++ {
-		vals, _, err := testerMap.GetValueBatch(
-			unsafe.Pointer(&batchKeys[0]),
-			startKeyPtr,
-			unsafe.Pointer(&nextKey),
-			uint32(stepSize),
-		)
+	lookupInSteps(testerMap, keys, 3)
 
-		if err != nil {
-			// ENOENT means we've finished iterating through all elements
-			if errors.Is(err, syscall.ENOENT) {
-				break
-			}
-			common.Error(fmt.Errorf("failed to batch lookup: %v", err))
-		}
-
-		startKeyPtr = unsafe.Pointer(&nextKey)
-
-		for i, val := range vals {
-			actual := common.ByteOrder().Uint32(val)
-			expected := batchKeys[i] + 1
-			if actual != expected {
-				common.Error(fmt.Errorf("GetValueBatch returned %v, expected %v", actual, expected))
-			}
-		}
+	// Test batch lookup in steps when all keys share one hash bucket.
+	log.Print("[TEST] GetValueBatch: Testing iterative batch lookup with all keys in one bucket")
+	colliderMap, err := bpfModule.GetMap("collider")
+	if err != nil {
+		common.Error(fmt.Errorf("failed to get map: %v", err))
 	}
+	colliderKeys := []uint32{8, 16, 21, 26}
+	colliderValues := []uint32{9, 17, 22, 27}
+	_, err = colliderMap.UpdateBatch(
+		unsafe.Pointer(&colliderKeys[0]),
+		unsafe.Pointer(&colliderValues[0]),
+		uint32(len(colliderKeys)),
+	)
+	if err != nil {
+		common.Error(err)
+	}
+	lookupInSteps(colliderMap, colliderKeys, 3)
 
 	// Test batch lookup with larger batch size than map content
 	// This should return all elements in the map
 	log.Print("[TEST] GetValueBatch: Testing with large batch size")
 	largeBatchKeys := make([]uint32, 10) // Larger than map size (4)
-	startKeyPtr = unsafe.Pointer(nil)
-	nextKey = uint64(0)
+	startKeyPtr := unsafe.Pointer(nil)
+	nextKey := uint64(0)
 
 	var batchCount uint32
 	_, batchCount, err = testerMap.GetValueBatch(
@@ -162,12 +151,14 @@ func main() {
 
 	// Test batch lookup with count greater than available elements.
 	log.Print("[TEST] GetValueBatch: Testing with count greater than available elements")
-	greaterCount := len(batchKeys) + 10
+	greaterCount := len(keys) + 10
+	// The kernel writes a key for each element it reads, up to count.
+	greaterKeys := make([]uint32, greaterCount)
 	startKeyPtr = unsafe.Pointer(nil)
 	nextKey = uint64(0)
 
 	_, _, err = testerMap.GetValueBatch(
-		unsafe.Pointer(&batchKeys[0]),
+		unsafe.Pointer(&greaterKeys[0]),
 		startKeyPtr,
 		unsafe.Pointer(&nextKey),
 		uint32(greaterCount),
@@ -189,7 +180,7 @@ func main() {
 	// Test batch lookup and delete in steps.
 	// We should have 4 keys in the map at this point: [1, 2, 3, 4]
 	totalKeysToDelete := uint32(4)
-	stepSize = 1
+	stepSize := 1
 	log.Printf("[TEST] GetValueAndDeleteBatch: Attempting to delete %d keys starting with batch size %d", totalKeysToDelete, stepSize)
 	step := 0
 	for totalKeysToDelete > 0 && step < 10 {
@@ -381,4 +372,59 @@ func main() {
 	}
 
 	log.Print("[TEST] All map-batch tests completed successfully!")
+}
+
+// lookupInSteps reads every element of m with GetValueBatch, step elements per
+// call, and checks that it gets each of keys once, with the value key+1.
+//
+// A hash map batch copies whole hash buckets, and fails with ENOSPC when the
+// first bucket it reaches holds more than step elements. The kernel picks the
+// hash seed at random, so with 4 keys and a step of 3 that happens on tester in
+// about 1 of 64 runs, and on collider in every run. On ENOSPC the step grows by
+// one and the call is retried. BPFMapLow.GetValueBatch in libbpfgo explains it
+// in full, with links to the kernel code.
+func lookupInSteps(m *bpf.BPFMap, keys []uint32, step int) {
+	seen := make(map[uint32]bool)
+	startKeyPtr := unsafe.Pointer(nil)
+	nextKey := uint64(0)
+	for calls := 0; calls < 2*len(keys); calls++ {
+		batchKeys := make([]uint32, step)
+		vals, _, err := m.GetValueBatch(
+			unsafe.Pointer(&batchKeys[0]),
+			startKeyPtr,
+			unsafe.Pointer(&nextKey),
+			uint32(step),
+		)
+		if err != nil {
+			// ENOENT means we've finished iterating through all elements
+			if errors.Is(err, syscall.ENOENT) {
+				break
+			}
+			// ENOSPC: the next bucket does not fit in step elements. nextKey
+			// holds its position, so the retry starts there.
+			if errors.Is(err, syscall.ENOSPC) && step < len(keys) {
+				log.Printf("[ENOSPC] GetValueBatch: a hash bucket holds more than %d elements, retrying with %d", step, step+1)
+				step++
+				continue
+			}
+			common.Error(fmt.Errorf("failed to batch lookup: %v", err))
+		}
+
+		startKeyPtr = unsafe.Pointer(&nextKey)
+
+		for i, val := range vals {
+			actual := common.ByteOrder().Uint32(val)
+			expected := batchKeys[i] + 1
+			if actual != expected {
+				common.Error(fmt.Errorf("GetValueBatch returned %v, expected %v", actual, expected))
+			}
+			if seen[batchKeys[i]] {
+				common.Error(fmt.Errorf("GetValueBatch returned key %d twice", batchKeys[i]))
+			}
+			seen[batchKeys[i]] = true
+		}
+	}
+	if len(seen) != len(keys) {
+		common.Error(fmt.Errorf("GetValueBatch returned %d of %d keys", len(seen), len(keys)))
+	}
 }
