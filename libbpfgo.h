@@ -19,6 +19,16 @@
 #include <linux/bpf.h>     // uapi
 #include <linux/if_link.h> // uapi
 
+// The libbpf version libbpfgo supports: the one in its libbpf submodule.
+// Update both with the submodule. CI builds against the submodule's
+// headers, so a bump that misses them does not compile.
+#define LIBBPFGO_LIBBPF_MAJOR 1
+#define LIBBPFGO_LIBBPF_MINOR 8
+
+#if LIBBPF_MAJOR_VERSION != LIBBPFGO_LIBBPF_MAJOR || LIBBPF_MINOR_VERSION != LIBBPFGO_LIBBPF_MINOR
+    #error "libbpfgo supports only the libbpf version above: build with its libbpf submodule"
+#endif
+
 void cgo_libbpf_set_print_fn();
 
 struct ring_buffer *cgo_init_ring_buf(int map_fd, uintptr_t ctx);

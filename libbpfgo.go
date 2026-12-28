@@ -31,6 +31,20 @@ func LibbpfVersionString() string {
 	return fmt.Sprintf("v%d.%d", MajorVersion(), MinorVersion())
 }
 
+// init refuses to run with a libbpf other than the one libbpfgo supports.
+// libbpfgo.h checks the headers when it compiles. This catches a program
+// linked against a libbpf.so of another version: every libbpf 1.x has
+// the soname libbpf.so.1, so the dynamic loader takes any of them that
+// has the symbols libbpfgo calls.
+func init() {
+	major, minor := int(C.libbpf_major_version()), int(C.libbpf_minor_version())
+	if major != C.LIBBPFGO_LIBBPF_MAJOR || minor != C.LIBBPFGO_LIBBPF_MINOR {
+		panic(fmt.Sprintf("libbpfgo: built for libbpf v%d.%d, running with libbpf v%d.%d: "+
+			"link the libbpf of libbpfgo's submodule as a static archive",
+			C.LIBBPFGO_LIBBPF_MAJOR, C.LIBBPFGO_LIBBPF_MINOR, major, minor))
+	}
+}
+
 //
 // Strict Mode
 //

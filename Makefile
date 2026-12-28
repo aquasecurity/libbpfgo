@@ -41,14 +41,17 @@ LDFLAGS =
 # golang
 
 CGO_CFLAGS_STATIC = "-I$(abspath $(OUTPUT)) -I$(LIBBPF_INCLUDE_UAPI)"
+# libbpf is always the static archive built from the submodule. The
+# binaries are fully static, unless SHARED_DEPS=1: then they link libelf,
+# zlib and libc as shared libraries.
+ifeq ($(SHARED_DEPS),1)
+CGO_LDFLAGS_STATIC = "$(LIBBPF_OBJDIR)/libbpf.a $(shell $(PKGCONFIG) --libs libelf zlib)"
+CGO_EXTLDFLAGS_STATIC = '-w'
+else
 CGO_LDFLAGS_STATIC = "$(shell PKG_CONFIG_PATH=$(LIBBPF_OBJDIR) $(PKGCONFIG) --static --libs libbpf)"
 CGO_EXTLDFLAGS_STATIC = '-w -extldflags "-static"'
+endif
 GO_LINT_ENV = CC=$(CLANG) CGO_CFLAGS=$(CGO_CFLAGS_STATIC) CGO_LDFLAGS=$(CGO_LDFLAGS_STATIC)
-
-CGO_CFLAGS_DYN = "-I. -I/usr/include/"
-CGO_LDFLAGS_DYN = "$(shell $(PKGCONFIG) --shared --libs libbpf)"
-
-# default == shared lib from OS package
 
 all: libbpfgo-static
 test: libbpfgo-static-test
@@ -68,25 +71,8 @@ libbpf-uapi: $(LIBBPF_SRC)
 libbpfgo-test-bpf-static: libbpfgo-static	# needed for serialization
 	$(MAKE) -C $(SELFTEST)/build
 
-libbpfgo-test-bpf-dynamic: libbpfgo-dynamic	# needed for serialization
-	$(MAKE) -C $(SELFTEST)/build
-
 libbpfgo-test-bpf-clean:
 	$(MAKE) -C $(SELFTEST)/build clean
-
-# libbpf: shared
-
-libbpfgo-dynamic: $(OUTPUT)/libbpf
-	CC=$(CLANG) \
-		CGO_CFLAGS=$(CGO_CFLAGS_DYN) \
-		CGO_LDFLAGS=$(CGO_LDFLAGS_DYN) \
-		$(GO) build .
-
-libbpfgo-dynamic-test: libbpfgo-test-bpf-dynamic
-	CC=$(CLANG) \
-		CGO_CFLAGS=$(CGO_CFLAGS_DYN) \
-		CGO_LDFLAGS=$(CGO_LDFLAGS_DYN) \
-		sudo -E $(GO) test .
 
 # libbpf: static
 
@@ -139,7 +125,7 @@ endif
 
 # current Go version (major.minor format)
 GO_VERSION := $(shell $(GO) version | sed -n 's/.*go\([0-9]*\.[0-9]*\).*/\1/p')
-SELFTESTS = $(shell find $(SELFTEST) -mindepth 1 -maxdepth 1 -type d ! -name 'common' ! -name 'build')
+SELFTESTS = $(shell find $(SELFTEST) -mindepth 1 -maxdepth 1 -type d ! -name 'common' ! -name 'build' ! -name 'libbpf-guard')
 
 define FOREACH
 	SELFTESTERR=0; \
@@ -163,28 +149,31 @@ endef
 
 .PHONY: selftest
 .PHONY: selftest-static
-.PHONY: selftest-dynamic
 .PHONY: selftest-run
 .PHONY: selftest-static-run
-.PHONY: selftest-dynamic-run
 .PHONY: selftest-clean
 
 selftest: selftest-static
 
 selftest-static:
 	$(call FOREACH, main-static)
-selftest-dynamic:
-	$(call FOREACH, main-dynamic)
 
 selftest-run: selftest-static-run
 
 selftest-static-run:
 	$(call FOREACH, run-static)
-selftest-dynamic-run:
-	$(call FOREACH, run-dynamic)
 
 selftest-clean:
 	$(call FOREACH, clean)
+
+# libbpf-guard checks that libbpfgo refuses another libbpf. It needs the
+# distribution's libbpf headers and libbpf.so (libbpf-dev on Ubuntu), in a
+# version other than the submodule's, so the selftest targets skip it.
+
+.PHONY: selftest-libbpf-guard
+
+selftest-libbpf-guard: libbpf-uapi $(LIBBPF_OBJ)
+	CC=$(CLANG) GO=$(GO) $(SELFTEST)/libbpf-guard/run.sh $(abspath $(OUTPUT)) $(LIBBPF_INCLUDE_UAPI)
 
 # go module maintenance
 

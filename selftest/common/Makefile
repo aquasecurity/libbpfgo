@@ -20,11 +20,16 @@ CFLAGS = -g -O2 -Wall -fpie -I$(abspath ../common)
 LDFLAGS =
 
 CGO_CFLAGS_STATIC = "-I$(abspath $(OUTPUT)) -I$(abspath ../common)"
+# libbpf is always the static archive built from the submodule. The
+# binaries are fully static, unless SHARED_DEPS=1: then they link libelf,
+# zlib and libc as shared libraries.
+ifeq ($(SHARED_DEPS),1)
+CGO_LDFLAGS_STATIC = "$(LIBBPF_OBJDIR)/libbpf.a $(shell $(PKGCONFIG) --libs libelf zlib)"
+CGO_EXTLDFLAGS_STATIC = '-w'
+else
 CGO_LDFLAGS_STATIC = "$(shell PKG_CONFIG_PATH=$(LIBBPF_OBJDIR) $(PKGCONFIG) --static --libs libbpf)"
 CGO_EXTLDFLAGS_STATIC = '-w -extldflags "-static"'
-
-CGO_CFLAGS_DYN = "-I. -I/usr/include/"
-CGO_LDFLAGS_DYN = "$(shell $(PKGCONFIG) --shared --libs libbpf)"
+endif
 
 MAIN = main
 
@@ -36,15 +41,11 @@ all: $(MAIN)-static
 
 .PHONY: libbpfgo
 .PHONY: libbpfgo-static
-.PHONY: libbpfgo-dynamic
 
 ## libbpfgo
 
 libbpfgo-static:
 	$(MAKE) -C $(BASEDIR) libbpfgo-static
-
-libbpfgo-dynamic:
-	$(MAKE) -C $(BASEDIR) libbpfgo-dynamic
 
 outputdir:
 	$(MAKE) -C $(BASEDIR) outputdir
@@ -57,7 +58,6 @@ $(MAIN).bpf.o: $(MAIN).bpf.c
 ## test
 
 .PHONY: $(MAIN)-static
-.PHONY: $(MAIN)-dynamic
 
 $(MAIN)-static: libbpfgo-static | $(MAIN).bpf.o
 	CC=$(CLANG) \
@@ -68,25 +68,15 @@ $(MAIN)-static: libbpfgo-static | $(MAIN).bpf.o
 		-tags netgo -ldflags $(CGO_EXTLDFLAGS_STATIC) \
 		-o $(MAIN)-static ./$(MAIN).go
 
-$(MAIN)-dynamic: libbpfgo-dynamic | $(MAIN).bpf.o
-	CC=$(CLANG) \
-		CGO_CFLAGS=$(CGO_CFLAGS_DYN) \
-		CGO_LDFLAGS=$(CGO_LDFLAGS_DYN) \
-		$(GO) build -o ./$(MAIN)-dynamic ./$(MAIN).go
-
 ## run
 
 .PHONY: run
 .PHONY: run-static
-.PHONY: run-dynamic
 
 run: run-static
 
 run-static: $(MAIN)-static
 	sudo ./run.sh $(MAIN)-static
 
-run-dynamic: $(MAIN)-dynamic
-	sudo ./run.sh $(MAIN)-dynamic
-
 clean:
-	rm -f *.o *-static *-dynamic
+	rm -f *.o *-static
